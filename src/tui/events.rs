@@ -18,6 +18,17 @@ pub struct ChangedFile {
     pub removed: u64,
 }
 
+impl From<&branches::FileChange> for ChangedFile {
+    fn from(change: &branches::FileChange) -> Self {
+        Self {
+            status: change.status.badge().into(),
+            path: change.path.clone(),
+            added: change.added,
+            removed: change.removed,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GitSnapshot {
     pub branch: Option<String>,
@@ -52,41 +63,7 @@ pub fn collect_git_snapshot(workspace: &Path) -> GitSnapshot {
     let stat = branches::working_tree_stat(workspace).unwrap_or_default();
     let porcelain = branches::git(workspace, &["status", "--porcelain"]).unwrap_or_default();
     let dirty = !porcelain.trim().is_empty() || !stat.files.is_empty();
-    let mut status_by_path = std::collections::HashMap::new();
-    for line in porcelain.lines() {
-        if line.len() >= 4 {
-            let code = line[..2].trim();
-            let path = line[3..].trim();
-            let badge = if code.contains('?') {
-                "A"
-            } else if code.contains('D') {
-                "D"
-            } else {
-                "M"
-            };
-            status_by_path.insert(path.to_owned(), badge.to_owned());
-        }
-    }
-    let files: Vec<ChangedFile> = stat
-        .files
-        .into_iter()
-        .map(|f| {
-            let status = status_by_path.get(&f.path).cloned().unwrap_or_else(|| {
-                if f.removed == 0 && f.added > 0 {
-                    "A"
-                } else {
-                    "M"
-                }
-                .into()
-            });
-            ChangedFile {
-                status,
-                path: f.path,
-                added: f.added,
-                removed: f.removed,
-            }
-        })
-        .collect();
+    let files: Vec<ChangedFile> = stat.files.iter().map(ChangedFile::from).collect();
     let unified_diff = branches::unified_diff(workspace, None).unwrap_or_default();
     GitSnapshot {
         branch: Some(branch),

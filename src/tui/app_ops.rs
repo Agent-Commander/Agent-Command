@@ -183,6 +183,45 @@ fn summarize_permission_command(input: &serde_json::Value) -> String {
     }
 }
 
+fn normalize_slashes(path: &str) -> String {
+    let forward = path.replace('\\', "/");
+    forward.trim_start_matches("./").to_owned()
+}
+
+fn strip_root(path: &str, root: &str) -> Option<String> {
+    let root = root.trim_end_matches('/');
+    let rest = path.strip_prefix(root)?.strip_prefix('/')?;
+    (!rest.is_empty()).then(|| rest.to_owned())
+}
+
+pub(crate) fn workspace_relative_path(workspace: &std::path::Path, path: &str) -> String {
+    let path = normalize_slashes(path);
+    let roots = [Some(workspace.to_path_buf()), workspace.canonicalize().ok()];
+    roots
+        .iter()
+        .flatten()
+        .find_map(|root| strip_root(&path, &normalize_slashes(&root.to_string_lossy())))
+        .unwrap_or(path)
+}
+
+pub(crate) fn merge_turn_changes(turn: &[ChangedFile], git: &[ChangedFile]) -> Vec<ChangedFile> {
+    let mut merged: Vec<ChangedFile> = turn
+        .iter()
+        .map(|change| {
+            git.iter()
+                .find(|file| file.path == change.path)
+                .cloned()
+                .unwrap_or_else(|| change.clone())
+        })
+        .collect();
+    for file in git {
+        if !merged.iter().any(|change| change.path == file.path) {
+            merged.push(file.clone());
+        }
+    }
+    merged
+}
+
 impl App {
     pub fn esc_armed_active(&self) -> bool {
         self.esc_armed_at
@@ -462,26 +501,10 @@ impl App {
     pub fn visible_changes(&self) -> Vec<ChangedFile> {
         if self.selected > 0 {
             if let Some(changes) = &self.crew[self.selected].changes {
-                return changes
-                    .files
-                    .iter()
-                    .map(|f| ChangedFile {
-                        status: if f.removed == 0 && f.added > 0 {
-                            "A".into()
-                        } else {
-                            "M".into()
-                        },
-                        path: f.path.clone(),
-                        added: f.added,
-                        removed: f.removed,
-                    })
-                    .collect();
+                return changes.files.iter().map(ChangedFile::from).collect();
             }
         }
-        if !self.turn_changes.is_empty() {
-            return self.turn_changes.clone();
-        }
-        self.git_snapshot.files.clone()
+        merge_turn_changes(&self.turn_changes, &self.git_snapshot.files)
     }
 
     pub(crate) fn automatic_update_check_enabled(&self) -> bool {
@@ -990,6 +1013,10 @@ impl App {
                     PatchKind::Update => "M",
                     PatchKind::Delete => "D",
                 };
+                let path = match &self.live {
+                    Some(live) => workspace_relative_path(&live.workspace, &path),
+                    None => normalize_slashes(&path),
+                };
                 if let Some(existing) = self.turn_changes.iter_mut().find(|c| c.path == path) {
                     existing.status = status.into();
                 } else {
@@ -999,6 +1026,9 @@ impl App {
                         added: 0,
                         removed: 0,
                     });
+                }
+                if let (Some(live), Some(tx)) = (&self.live, &self.bg_tx) {
+                    events::spawn_git_refresh(live.workspace.clone(), tx.clone());
                 }
             }
             NormalizedEvent::PermissionAsked {
@@ -3059,6 +3089,157 @@ impl App {
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    fn change(status: &str, path: &str, added: u64, removed: u64) -> ChangedFile {
+        ChangedFile {
+            status: status.into(),
+            path: path.into(),
+            added,
+            removed,
+        }
+    }
+
+    #[test]
+    fn workspace_relative_path_strips_the_workspace_and_normalizes_slashes() {
+        let workspace = std::path::Path::new("/var/lib/openbot/ws");
+        assert_eq!(
+            workspace_relative_path(workspace, "/var/lib/openbot/ws/app.py"),
+            "app.py"
+        );
+        assert_eq!(
+            workspace_relative_path(workspace, "/var/lib/openbot/ws/src\\λ.rs"),
+            "src/λ.rs"
+        );
+        assert_eq!(
+            workspace_relative_path(workspace, "./test_app.py"),
+            "test_app.py"
+        );
+        assert_eq!(
+            workspace_relative_path(workspace, "/var/lib/openbot/wsx/app.py"),
+            "/var/lib/openbot/wsx/app.py"
+        );
+        assert_eq!(
+            workspace_relative_path(
+                std::path::Path::new("C:\\work\\repo"),
+                "C:\\work\\repo\\app.py"
+            ),
+            "app.py"
+        );
+    }
+
+    #[test]
+    fn change_row_paths_keep_the_file_name_when_truncated() {
+        use crate::tui::render::truncate_path_width;
+        assert_eq!(truncate_path_width("app.py", 10), "app.py");
+        assert_eq!(
+            truncate_path_width("src/tui/λ_render.rs", 12),
+            "…λ_render.rs"
+        );
+        assert_eq!(truncate_path_width("abc", 1), "…");
+    }
+
+    #[test]
+    fn merge_turn_changes_prefers_git_counts_and_never_duplicates_paths() {
+        let turn = [
+            change("A", "app.py", 0, 0),
+            change("A", "test_app.py", 0, 0),
+        ];
+        let git = [
+            change("M", "app.py", 4, 0),
+            change("A", "test_app.py", 41, 0),
+            change("M", "README", 1, 1),
+        ];
+        assert_eq!(
+            merge_turn_changes(&turn, &git),
+            [
+                change("M", "app.py", 4, 0),
+                change("A", "test_app.py", 41, 0),
+                change("M", "README", 1, 1),
+            ]
+        );
+        assert_eq!(merge_turn_changes(&[], &git), git);
+        assert_eq!(merge_turn_changes(&turn, &[]), turn);
+    }
+
+    #[cfg(unix)]
+    fn rail_text(app: &mut App) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_changed_events_store_relative_paths_and_refresh_live_counts() {
+        use crate::specialists::tests::{git_repository, Scratch};
+        use std::fs;
+        let scratch = Scratch::new("changes-rail");
+        let repository = scratch.0.join("ws");
+        git_repository(&repository);
+        crate::branches::tests::configure_identity(&repository);
+        fs::write(repository.join("app.py"), "print('a')\n").unwrap();
+        crate::branches::git(&repository, &["add", "app.py"]).unwrap();
+        crate::branches::git(&repository, &["commit", "-qm", "App"]).unwrap();
+        let appended: String = (0..4).map(|n| format!("print({n})\n")).collect();
+        fs::write(repository.join("app.py"), format!("print('a')\n{appended}")).unwrap();
+        let tests: String = (0..41).map(|n| format!("assert {n}\n")).collect();
+        fs::write(repository.join("test_app.py"), tests).unwrap();
+
+        let mut app = app_with_background_channel(None);
+        app.live = Some(crate::Live::new(repository.clone(), Vec::new(), None));
+        for (path, kind) in [
+            ("app.py", PatchKind::Update),
+            ("test_app.py", PatchKind::Add),
+        ] {
+            app.handle_normalized_event(
+                specialists::COMMANDER,
+                NormalizedEvent::FileChanged {
+                    path: repository.join(path).to_string_lossy().into_owned(),
+                    kind,
+                },
+            );
+        }
+        let paths: Vec<&str> = app.turn_changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["app.py", "test_app.py"]);
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.git_snapshot.files.len() < 2 && Instant::now() < deadline {
+            if let Some(Ok(event)) = app
+                .bg_rx
+                .as_ref()
+                .map(|rx| rx.recv_timeout(Duration::from_millis(200)))
+            {
+                app.apply_background_event(event);
+            }
+        }
+        assert_eq!(
+            app.visible_changes(),
+            [
+                change("M", "app.py", 4, 0),
+                change("A", "test_app.py", 41, 0)
+            ]
+        );
+        let screen = rail_text(&mut app);
+        let words = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("CHANGES (2)"), "{screen}");
+        assert!(words.contains("M app.py +4 -0"), "{screen}");
+        assert!(words.contains("A test_app.py +41 -0"), "{screen}");
+        assert!(!words.contains("+0 -0"), "{screen}");
+        assert!(!screen.contains(&*repository.to_string_lossy()), "{screen}");
+        assert!(app
+            .git_snapshot
+            .unified_diff
+            .contains("diff --git a/test_app.py b/test_app.py"));
+    }
 
     fn app_with_background_channel(last_check: Option<Instant>) -> App {
         let (tx, rx) = mpsc::channel();
