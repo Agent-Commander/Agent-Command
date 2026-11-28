@@ -891,6 +891,12 @@ pub(crate) enum Command {
     },
     SettledDrawer,
     Settings,
+    Attach {
+        path: Option<String>,
+    },
+    Open {
+        path: String,
+    },
     Connect,
     Update,
     Disconnect {
@@ -946,7 +952,7 @@ pub struct CommandHelp {
     pub summary: &'static str,
 }
 
-const HELP_ENTRIES: [CommandHelp; 27] = [
+const HELP_ENTRIES: [CommandHelp; 29] = [
     CommandHelp {
         usage: "/help",
         summary: "Show all slash commands and routing prefixes.",
@@ -1032,6 +1038,14 @@ const HELP_ENTRIES: [CommandHelp; 27] = [
         summary: "Search, list or log the isolated Self-Improvement Memory of failed and working attempts.",
     },
     CommandHelp {
+        usage: "/attach PATH",
+        summary: "Attach a local image (png, jpg, jpeg, webp, gif, bmp) or text file without the host clipboard.",
+    },
+    CommandHelp {
+        usage: "/open PATH",
+        summary: "Open a workspace file in $EDITOR (Ctrl+G / Ctrl+X e edits the prompt draft).",
+    },
+    CommandHelp {
         usage: "/settings",
         summary: "Open Settings panel.",
     },
@@ -1057,8 +1071,10 @@ const HELP_ENTRIES: [CommandHelp; 27] = [
     },
 ];
 
-const KNOWN_SLASH_COMMANDS: [&str; 33] = [
+const KNOWN_SLASH_COMMANDS: [&str; 35] = [
     "/help",
+    "/attach",
+    "/open",
     "/spawn",
     "/ask",
     "/review",
@@ -1375,6 +1391,8 @@ const REVIEW_USAGE: &str = "Usage: /review NAME [--next-revision] [FOCUS]";
 const MODE_FLAG: &str = "--mode";
 const NEXT_REVISION_FLAG: &str = "--next-revision";
 const ASK_USAGE: &str = "Usage: /ask NAME TASK";
+pub(crate) const OPEN_USAGE: &str =
+    "Usage: /open PATH (opens a workspace file in $EDITOR; Ctrl+G / Ctrl+X e edits the prompt draft)";
 const REMOVE_USAGE: &str = "Usage: /remove NAME";
 const ENTRY_USAGE: &str = "Usage: /entry PROVIDER/PROFILE or /entry auto";
 const SIDE_USAGE: &str = "Usage: /btw QUESTION (alias /side QUESTION)";
@@ -1518,6 +1536,11 @@ pub(crate) fn parse_command(input: &str) -> Result<Command, String> {
         },
         "/roster" => Ok(Command::Roster),
         "/settings" => Ok(Command::Settings),
+        "/attach" => Ok(Command::Attach {
+            path: optional(rest),
+        }),
+        "/open" if !rest.is_empty() => Ok(Command::Open { path: rest.into() }),
+        "/open" => Err(OPEN_USAGE.into()),
         "/connect" => Ok(Command::Connect),
         "/update" if rest.is_empty() => Ok(Command::Update),
         "/update" => Err(UPDATE_USAGE.into()),
@@ -1823,14 +1846,16 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 pub(crate) fn run(args: &[String]) -> io::Result<()> {
-    let store = Store::new(auth::root()?);
-    run_with(
-        &store,
-        &std::env::current_dir()?,
-        args,
-        &mut io::stdout(),
-        &branches::Tools::default(),
-    )
+    run_help_or(args, &mut io::stdout(), || {
+        let store = Store::new(auth::root()?);
+        run_with(
+            &store,
+            &std::env::current_dir()?,
+            args,
+            &mut io::stdout(),
+            &branches::Tools::default(),
+        )
+    })
 }
 
 pub(crate) fn branch_label(member: &Member) -> String {
@@ -1896,6 +1921,24 @@ fn short_commit(commit: &str) -> &str {
 }
 
 const SHORT_COMMIT: usize = 8;
+
+fn wants_help(args: &[String]) -> bool {
+    matches!(
+        args.first().map(String::as_str),
+        Some("--help" | "-h" | "help")
+    )
+}
+
+pub(crate) fn run_help_or(
+    args: &[String],
+    out: &mut impl Write,
+    run: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if wants_help(args) {
+        return writeln!(out, "{CLI_USAGE}");
+    }
+    run()
+}
 
 fn run_with(
     store: &Store,
@@ -2820,6 +2863,46 @@ pub(crate) mod tests {
 #[cfg(test)]
 mod cross_platform_tests {
     use super::*;
+
+    #[test]
+    fn attach_and_open_commands_parse_and_appear_in_help() {
+        assert_eq!(
+            parse_command("/attach logs/error.txt"),
+            Ok(Command::Attach {
+                path: Some("logs/error.txt".into())
+            })
+        );
+        assert_eq!(parse_command("/attach"), Ok(Command::Attach { path: None }));
+        assert_eq!(
+            parse_command("/open src/app.py"),
+            Ok(Command::Open {
+                path: "src/app.py".into()
+            })
+        );
+        assert_eq!(parse_command("/open"), Err(OPEN_USAGE.into()));
+        let help = format_help();
+        assert!(help.contains("/attach PATH"));
+        assert!(help.contains("/open PATH"));
+        assert_eq!(closest_command("/attch").as_deref(), Some("/attach"));
+    }
+
+    #[test]
+    fn specialist_help_flags_write_usage_without_running() {
+        for flag in ["--help", "-h", "help"] {
+            let mut out = Vec::new();
+            run_help_or(&[flag.to_owned()], &mut out, || panic!("must not run")).unwrap();
+            assert!(String::from_utf8(out)
+                .unwrap()
+                .starts_with("Usage: agent-command specialist"));
+        }
+        let mut ran = false;
+        run_help_or(&["list".to_owned()], &mut Vec::new(), || {
+            ran = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+    }
 
     struct TempDir(PathBuf);
 

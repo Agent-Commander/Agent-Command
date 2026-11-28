@@ -455,3 +455,38 @@ fn triage_help_flags_print_usage_and_succeed() {
         assert!(text.contains("-h, --help"), "{flag}: {text}");
     }
 }
+
+#[test]
+fn specialist_help_flags_print_usage_and_exit_zero() {
+    let root =
+        std::env::temp_dir().join(format!("agent-cli-specialist-help-{}", std::process::id()));
+    for flag in ["--help", "-h"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_agent-command"))
+            .args(["specialist", flag])
+            .env("SUB_AUTH_DIR", &root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flag}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Usage: agent-command specialist"),
+            "{stdout}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn top_level_help_lists_unified_editor_hints() {
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-command"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Ctrl+G / Ctrl+X e: $EDITOR (prompt draft)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("/open <path>: file in $EDITOR"), "{stdout}");
+    assert!(stdout.contains("/attach <path>"), "{stdout}");
+}

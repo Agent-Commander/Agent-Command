@@ -48,7 +48,7 @@ fn install_panic_restore_hook() {
     }));
 }
 
-fn run_external_editor(initial: &str) -> io::Result<Option<String>> {
+fn with_suspended_tui<T>(run: impl FnOnce() -> T) -> T {
     let _ = execute!(
         io::stdout(),
         DisableBracketedPaste,
@@ -56,7 +56,7 @@ fn run_external_editor(initial: &str) -> io::Result<Option<String>> {
         LeaveAlternateScreen
     );
     let _ = disable_raw_mode();
-    let edited = editor::edit_in_external_editor(initial);
+    let outcome = run();
     let _ = enable_raw_mode();
     let _ = execute!(
         io::stdout(),
@@ -64,7 +64,21 @@ fn run_external_editor(initial: &str) -> io::Result<Option<String>> {
         EnableMouseCapture,
         EnableBracketedPaste
     );
-    edited
+    outcome
+}
+
+fn run_external_editor(initial: &str) -> io::Result<Option<String>> {
+    with_suspended_tui(|| editor::edit_in_external_editor(initial))
+}
+
+fn write_terminal_output(stdout: &mut io::Stdout, sequences: &[String]) {
+    if sequences.is_empty() {
+        return;
+    }
+    for sequence in sequences {
+        let _ = stdout.write_all(sequence.as_bytes());
+    }
+    let _ = stdout.flush();
 }
 
 fn key_as_paste_piece(key: KeyEvent) -> Option<char> {
@@ -232,10 +246,12 @@ pub fn run_cli(args: &[String]) -> io::Result<()> {
              \x20      agent-command update\n\
              \x20      agent-command triage [--json] [--pipe claude|codex|gemini]\n\n\
              Interactive Single-Canvas TUI:\n\
-             \x20 Composer: Shift+Enter / Alt+Enter / Ctrl+J newline · Enter send/queue · Ctrl+Enter steer · / commands · @ files/models · ! shell · Ctrl+X e ($EDITOR)\n\
+             \x20 Composer: Shift+Enter / Alt+Enter / Ctrl+J newline · Enter send/queue · Ctrl+Enter steer · / commands · @ files/models · ! shell · {editor_hint} (prompt draft) · {open_hint} · /attach <path>\n\
              \x20 Navigation: Ctrl+P / Ctrl+K command palette · Ctrl+B toggle right rail · Ctrl+E expand tool/thinking · Ctrl+Y copy reply · PageUp/PageDown/wheel scroll · d diff viewer\n\
              \x20 Controls: Esc×2 cancel turn · Ctrl+C / Ctrl+Q clean exit · F2 cycle profile · F3 settings · F6 update pill · /help command list\n\
-             \x20 Existing claude, codex, gemini, and gh logins are auto-adopted passively on boot."
+             \x20 Existing claude, codex, gemini, and gh logins are auto-adopted passively on boot.",
+            editor_hint = editor::EXTERNAL_EDITOR_HINT,
+            open_hint = editor::OPEN_FILE_HINT,
         );
         return Ok(());
     }
@@ -302,6 +318,12 @@ pub fn run_cli(args: &[String]) -> io::Result<()> {
                 app.full_redraw = true;
             }
 
+            if let Some(path) = app.take_external_file_request() {
+                let result = with_suspended_tui(|| editor::open_file_in_external_editor(&path));
+                app.finish_external_file_edit(&path, result);
+                app.full_redraw = true;
+            }
+
             let force_redraw = std::mem::take(&mut app.full_redraw);
             if force_redraw {
                 terminal.clear()?;
@@ -325,6 +347,8 @@ pub fn run_cli(args: &[String]) -> io::Result<()> {
             } else {
                 terminal.draw(|f| app.draw(f))?;
             }
+
+            write_terminal_output(&mut io::stdout(), &app.take_pending_terminal_output());
 
             if event::poll(Duration::from_millis(33))? {
                 let batch = drain_input_batch()?;
