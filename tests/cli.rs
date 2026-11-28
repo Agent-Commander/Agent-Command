@@ -458,7 +458,8 @@ fn triage_help_flags_print_usage_and_succeed() {
 
 #[test]
 fn specialist_help_flags_print_usage_and_exit_zero() {
-    let root = std::env::temp_dir().join(format!("agent-cli-specialist-{}", std::process::id()));
+    let root =
+        std::env::temp_dir().join(format!("agent-cli-specialist-help-{}", std::process::id()));
     for flag in ["--help", "-h"] {
         let output = Command::new(env!("CARGO_BIN_EXE_agent-command"))
             .args(["specialist", flag])
