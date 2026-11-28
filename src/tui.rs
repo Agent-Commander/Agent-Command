@@ -217,8 +217,11 @@ pub fn build_palette_items(
             id: "editor.external".into(),
             category: "Composer".into(),
             label: "Edit Prompt in $EDITOR".into(),
-            detail: "Open current draft in external editor".into(),
-            shortcut: "Ctrl+X e".into(),
+            detail: format!(
+                "Open current draft in external editor · {}",
+                crate::editor::OPEN_FILE_HINT
+            ),
+            shortcut: crate::editor::EXTERNAL_EDITOR_KEYS.into(),
             suggested: false,
         },
         PaletteItem {
@@ -343,29 +346,102 @@ pub fn build_mention_candidates(workspace: &Path, crew: &[Member]) -> Vec<Autoco
         });
     }
 
-    if let Ok(entries) = fs::read_dir(workspace) {
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') || name == "target" || name == "node_modules" {
-                    return None;
-                }
-                Some(name)
-            })
-            .collect();
-        names.sort();
-        for name in names.into_iter().take(40) {
-            items.push(AutocompleteItem {
-                value: name.clone(),
-                label: format!("@{name}"),
-                detail: "Workspace path".into(),
-                kind: "file",
-            });
-        }
+    for path in workspace_mention_paths(workspace) {
+        items.push(AutocompleteItem {
+            label: format!("@{path}"),
+            value: path,
+            detail: "Workspace file".into(),
+            kind: "file",
+        });
     }
 
     items
+}
+
+const MENTION_FILE_LIMIT: usize = 500;
+const MENTION_DIR_LIMIT: usize = 400;
+const MENTION_SKIPPED_DIRS: [&str; 3] = [".git", "target", "node_modules"];
+
+#[derive(Default)]
+struct RootIgnore {
+    names: Vec<String>,
+    suffixes: Vec<String>,
+}
+
+impl RootIgnore {
+    fn load(workspace: &Path) -> Self {
+        let mut ignore = Self::default();
+        let Ok(text) = fs::read_to_string(workspace.join(".gitignore")) else {
+            return ignore;
+        };
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+                continue;
+            }
+            let pattern = line.trim_start_matches('/').trim_end_matches('/');
+            if let Some(suffix) = pattern.strip_prefix('*') {
+                if !suffix.is_empty() && !suffix.contains(['*', '?', '[', '/']) {
+                    ignore.suffixes.push(suffix.to_owned());
+                }
+            } else if !pattern.is_empty() && !pattern.contains(['*', '?', '[', '/']) {
+                ignore.names.push(pattern.to_owned());
+            }
+        }
+        ignore
+    }
+
+    fn skips(&self, name: &str) -> bool {
+        name.starts_with('.')
+            || MENTION_SKIPPED_DIRS.contains(&name)
+            || self.names.iter().any(|ignored| ignored == name)
+            || self
+                .suffixes
+                .iter()
+                .any(|suffix| name.ends_with(suffix.as_str()))
+    }
+}
+
+pub fn workspace_mention_paths(workspace: &Path) -> Vec<String> {
+    let ignore = RootIgnore::load(workspace);
+    let mut files = Vec::new();
+    let mut pending = std::collections::VecDeque::from([workspace.to_path_buf()]);
+    let mut visited_dirs = 0usize;
+    while let Some(dir) = pending.pop_front() {
+        if visited_dirs >= MENTION_DIR_LIMIT || files.len() >= MENTION_FILE_LIMIT {
+            break;
+        }
+        visited_dirs += 1;
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<fs::DirEntry> = entries.flatten().collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if ignore.skips(&name) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                pending.push_back(entry.path());
+            } else if file_type.is_file() && files.len() < MENTION_FILE_LIMIT {
+                if let Ok(relative) = entry.path().strip_prefix(workspace) {
+                    files.push(slash_path(relative));
+                }
+            }
+        }
+    }
+    files
+}
+
+fn slash_path(path: &Path) -> String {
+    path.components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 pub fn provider_short_name(provider: Provider) -> &'static str {

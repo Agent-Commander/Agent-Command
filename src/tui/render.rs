@@ -926,11 +926,30 @@ fn draw_right_rail(app: &mut App, frame: &mut Frame, area: Rect, palette: &UiPal
             }
         } else {
             let max_change_rows = bottom.saturating_sub(y + 7).min(6) as usize;
-            for file in changes.iter().take(max_change_rows.max(1)) {
+            let focused_change = app
+                .rail_focused
+                .then(|| app.focused_change_index())
+                .flatten();
+            let visible_rows = max_change_rows.max(1);
+            let first_row = focused_change
+                .map(|index| (index + 1).saturating_sub(visible_rows))
+                .unwrap_or(0);
+            for (index, file) in changes
+                .iter()
+                .enumerate()
+                .skip(first_row)
+                .take(visible_rows)
+            {
                 if y >= bottom.saturating_sub(6) {
                     break;
                 }
-                draw_change_row(frame, Rect::new(inner.x, y, inner.width, 1), file, palette);
+                draw_change_row(
+                    frame,
+                    Rect::new(inner.x, y, inner.width, 1),
+                    file,
+                    focused_change == Some(index),
+                    palette,
+                );
                 app.rail_hits
                     .push((Rect::new(inner.x, y, inner.width, 1), RailHit::OpenDiff));
                 y += 1;
@@ -1038,8 +1057,23 @@ fn draw_right_rail(app: &mut App, frame: &mut Frame, area: Rect, palette: &UiPal
     }
 }
 
-fn draw_change_row(frame: &mut Frame, rect: Rect, file: &ChangedFile, palette: &UiPalette) {
-    let bg = palette.surface;
+fn draw_change_row(
+    frame: &mut Frame,
+    rect: Rect,
+    file: &ChangedFile,
+    focused: bool,
+    palette: &UiPalette,
+) {
+    let bg = if focused {
+        palette.selection_bg
+    } else {
+        palette.surface
+    };
+    let path_fg = if focused {
+        palette.selection_fg
+    } else {
+        palette.fg
+    };
     let w = rect.width as usize;
     let stat = format!("+{} -{}", file.added, file.removed);
     let stat_w = display_width(&stat);
@@ -1062,7 +1096,7 @@ fn draw_change_row(frame: &mut Frame, rect: Rect, file: &ChangedFile, palette: &
                     .bg(bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(path_text, Style::default().fg(palette.fg).bg(bg)),
+            Span::styled(path_text, Style::default().fg(path_fg).bg(bg)),
             Span::styled(" ".repeat(pad), Style::default().bg(bg)),
             Span::styled(
                 format!("{stat} "),
@@ -1169,14 +1203,29 @@ fn draw_composer_image_badge(
     palette: &UiPalette,
 ) {
     let images = app.composer.images();
-    if images.is_empty() || composer_area.width < 26 || composer_area.height < 3 {
+    let files: Vec<_> = app.composer.file_attachments().collect();
+    if (images.is_empty() && files.is_empty())
+        || composer_area.width < 26
+        || composer_area.height < 3
+    {
         return;
     }
-    let summary = if images.len() == 1 {
-        format!(" [Image #1 · {}] ", truncate_width(&images[0].label, 24))
-    } else {
-        format!(" [{} images attached] ", images.len())
-    };
+    let mut chips = Vec::new();
+    match images {
+        [] => {}
+        [image] => chips.push(format!(
+            "[Image #{} · {}]",
+            image.id,
+            truncate_width(&image.label, 24)
+        )),
+        many => chips.push(format!("[{} images attached]", many.len())),
+    }
+    match files.as_slice() {
+        [] => {}
+        [file] => chips.push(truncate_width(&file.placeholder, 36)),
+        many => chips.push(format!("[{} files attached]", many.len())),
+    }
+    let summary = format!(" {} ", chips.join(" "));
     let max_badge_w = composer_area.width.saturating_sub(18);
     if max_badge_w < 8 {
         return;
