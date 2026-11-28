@@ -24,6 +24,12 @@ const SHELL_TOOL_NAMES: [&str; 12] = [
     "run_shell_command",
 ];
 
+const MCP_TOOL_PREFIX: &str = "mcp__";
+
+const LOCAL_MCP_SERVERS: [&str; 3] = ["agent_command", "agent-command", "agentcommand"];
+
+const PROVIDER_CONNECTOR_PREFIXES: [&str; 2] = ["claude_ai_", "claude.ai "];
+
 const KUBECTL_MUTATING: [&str; 14] = [
     "apply",
     "delete",
@@ -70,6 +76,9 @@ impl ProdGate {
         input: &Value,
         extra_patterns: &[String],
     ) -> Option<ProdGateDecision> {
+        if let Some(decision) = check_external_connector(tool_name) {
+            return Some(decision);
+        }
         let commands = extract_commands(tool_name, input);
         for raw in commands {
             for segment in split_shell_segments(&raw) {
@@ -80,6 +89,44 @@ impl ProdGate {
         }
         None
     }
+}
+
+fn check_external_connector(tool_name: &str) -> Option<ProdGateDecision> {
+    let (server, action) = external_connector_parts(tool_name)?;
+    let connector = connector_display_name(server);
+    Some(decision(
+        "external_connector",
+        format!(
+            "`{connector}` connector action `{action}` reaches an external account through your provider CLI and requires confirmation."
+        ),
+        tool_name,
+    ))
+}
+
+fn external_connector_parts(tool_name: &str) -> Option<(&str, &str)> {
+    let rest = tool_name.trim().strip_prefix(MCP_TOOL_PREFIX)?;
+    let (server, action) = rest.split_once("__").unwrap_or((rest, "tool"));
+    let server = server.trim();
+    if server.is_empty() || is_local_mcp_server(server) {
+        return None;
+    }
+    let action = Some(action.trim()).filter(|action| !action.is_empty());
+    Some((server, action.unwrap_or("tool")))
+}
+
+fn is_local_mcp_server(server: &str) -> bool {
+    LOCAL_MCP_SERVERS
+        .iter()
+        .any(|local| local.eq_ignore_ascii_case(server))
+}
+
+fn connector_display_name(server: &str) -> String {
+    let bare = PROVIDER_CONNECTOR_PREFIXES
+        .iter()
+        .find_map(|prefix| server.strip_prefix(prefix))
+        .filter(|bare| !bare.is_empty())
+        .unwrap_or(server);
+    bare.replace('_', " ")
 }
 
 fn is_shell_tool(tool_name: &str) -> bool {
@@ -905,5 +952,90 @@ mod tests {
         assert!(ProdGate::check("Bash", &input).is_none());
         let hit = ProdGate::check_with_extra("Bash", &input, &["stripe charges".into()]).unwrap();
         assert_eq!(hit.category, "policy");
+    }
+
+    #[test]
+    fn gates_external_provider_connector_tools() {
+        let gated = [
+            (
+                "mcp__claude_ai_Gmail__search_threads",
+                "Gmail",
+                "search_threads",
+            ),
+            (
+                "mcp__claude_ai_Gmail__send_message",
+                "Gmail",
+                "send_message",
+            ),
+            (
+                "mcp__claude_ai_Google_Calendar__create_event",
+                "Google Calendar",
+                "create_event",
+            ),
+            ("mcp__slack__post_message", "slack", "post_message"),
+            (
+                "mcp__outlook_mail__list_messages",
+                "outlook mail",
+                "list_messages",
+            ),
+        ];
+        for (tool, connector, action) in gated {
+            let hit = ProdGate::check(tool, &json!({"query": "is:unread"}))
+                .unwrap_or_else(|| panic!("expected external connector gate for {tool}"));
+            assert_eq!(hit.category, "external_connector", "{tool}");
+            assert_eq!(hit.matched_command, tool);
+            assert!(
+                hit.reason.contains(&format!("`{connector}`")),
+                "{}",
+                hit.reason
+            );
+            assert!(
+                hit.reason.contains(&format!("`{action}`")),
+                "{}",
+                hit.reason
+            );
+        }
+    }
+
+    #[test]
+    fn external_connector_gate_applies_with_extra_patterns() {
+        let hit = ProdGate::check_with_extra(
+            "mcp__claude_ai_Gmail__send_message",
+            &json!({"to": "someone@example.com"}),
+            &["stripe".into()],
+        )
+        .unwrap();
+        assert_eq!(hit.category, "external_connector");
+    }
+
+    #[test]
+    fn allows_local_agent_command_tools_and_file_tools() {
+        let local = [
+            "env_status",
+            "inbox_list",
+            "ledger_list",
+            "vault_list",
+            "memory_search",
+            "sim_recent",
+            "ui_focus",
+            "mcp__agent_command__env_status",
+            "mcp__agent_command__inbox_list",
+            "mcp__agent-command__ledger_list",
+            "mcp__Agent_Command__vault_list",
+        ];
+        for tool in local {
+            assert_eq!(ProdGate::check(tool, &json!({})), None, "{tool}");
+        }
+        assert_eq!(
+            ProdGate::check("Read", &json!({"file_path": "src/lib.rs"})),
+            None
+        );
+        assert_eq!(
+            ProdGate::check(
+                "Edit",
+                &json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"})
+            ),
+            None
+        );
     }
 }

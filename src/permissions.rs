@@ -689,6 +689,33 @@ mod tests {
     }
 
     #[test]
+    fn prod_gate_floors_external_connector_calls_and_leaves_local_tools_alone() {
+        let mut policy = PermissionPolicy::for_mode(PermissionMode::WorkspaceAuto);
+        policy.push_fallback("*", "*", PermissionEffect::Allow);
+        let gmail = "mcp__claude_ai_Gmail__send_message";
+        let gated = policy.evaluate(gmail, gmail, &json!({"to": "a@example.com"}));
+        assert_eq!(gated.effect, PermissionEffect::Ask);
+        let decision = gated.prod_gate.expect("external connector gate");
+        assert_eq!(decision.category, "external_connector");
+        assert!(gated.reason.unwrap_or_default().contains("`Gmail`"));
+
+        let local = policy.evaluate("mcp__agent_command__inbox_list", "inbox", &json!({}));
+        assert_eq!(local.effect, PermissionEffect::Allow);
+        assert!(local.prod_gate.is_none());
+
+        policy.prod_gate_enabled = false;
+        let ungated = policy.evaluate(gmail, gmail, &json!({}));
+        assert!(ungated.prod_gate.is_none());
+
+        policy.prod_gate_enabled = true;
+        policy.unattended = true;
+        assert_eq!(
+            policy.evaluate(gmail, gmail, &json!({})).effect,
+            PermissionEffect::Deny
+        );
+    }
+
+    #[test]
     fn modes_parse_from_their_flags_and_round_trip_through_serde() {
         for mode in PermissionMode::ALL {
             assert_eq!(PermissionMode::parse(mode.flag()).unwrap(), mode);

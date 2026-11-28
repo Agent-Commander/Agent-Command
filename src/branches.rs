@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
-    fs, io,
+    fs,
+    io::{self, Read},
     path::Path,
     process::{Command as Process, Stdio},
 };
@@ -13,6 +15,7 @@ const MAX_BRANCH_SUFFIX: usize = 99;
 const DEFAULT_REMOTE: &str = "origin";
 const TITLE_CHARS: usize = 72;
 const GH_PROGRAM: &str = "gh";
+const UNTRACKED_DIFF_BYTE_CAP: u64 = 256 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,9 +25,36 @@ pub struct Branch {
     pub base_commit: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ChangeStatus {
+    Added,
+    #[default]
+    Modified,
+    Deleted,
+}
+
+impl ChangeStatus {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Added => "A",
+            Self::Modified => "M",
+            Self::Deleted => "D",
+        }
+    }
+
+    fn from_name_status(code: &str) -> Self {
+        match code.chars().next() {
+            Some('A') => Self::Added,
+            Some('D') => Self::Deleted,
+            _ => Self::Modified,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FileChange {
     pub path: String,
+    pub status: ChangeStatus,
     pub added: u64,
     pub removed: u64,
 }
@@ -186,11 +216,43 @@ fn parse_numstat(text: &str) -> Vec<FileChange> {
             let path = fields.next().filter(|path| !path.is_empty())?;
             Some(FileChange {
                 path: path.to_owned(),
+                status: ChangeStatus::Modified,
                 added: added.parse().unwrap_or(0),
                 removed: removed.parse().unwrap_or(0),
             })
         })
         .collect()
+}
+
+fn parse_name_status(text: &str) -> HashMap<String, ChangeStatus> {
+    let mut fields = text.split('\0').map(|field| field.trim_start_matches('\n'));
+    let mut statuses = HashMap::new();
+    while let (Some(code), Some(path)) = (fields.next(), fields.next()) {
+        if !code.is_empty() && !path.is_empty() {
+            statuses.insert(path.to_owned(), ChangeStatus::from_name_status(code));
+        }
+    }
+    statuses
+}
+
+fn tracked_changes(directory: &Path, base: &[&str]) -> io::Result<Vec<FileChange>> {
+    let numstat_args = [&["diff", "--numstat", "-z", "--no-renames"], base, &["--"]].concat();
+    let name_status_args = [
+        &["diff", "--name-status", "-z", "--no-renames"],
+        base,
+        &["--"],
+    ]
+    .concat();
+    let mut files = parse_numstat(&git_raw(directory, &numstat_args)?);
+    let statuses = git_raw(directory, &name_status_args)
+        .map(|text| parse_name_status(&text))
+        .unwrap_or_default();
+    for file in &mut files {
+        if let Some(status) = statuses.get(&file.path) {
+            file.status = *status;
+        }
+    }
+    Ok(files)
 }
 
 fn text_lines(bytes: &[u8]) -> u64 {
@@ -202,6 +264,18 @@ fn text_lines(bytes: &[u8]) -> u64 {
 }
 
 fn untracked(worktree: &Path) -> io::Result<Vec<FileChange>> {
+    Ok(untracked_paths(worktree)?
+        .into_iter()
+        .map(|path| FileChange {
+            added: fs::read(worktree.join(&path)).map_or(0, |bytes| text_lines(&bytes)),
+            path,
+            status: ChangeStatus::Added,
+            removed: 0,
+        })
+        .collect())
+}
+
+fn untracked_paths(worktree: &Path) -> io::Result<Vec<String>> {
     let listing = git_raw(
         worktree,
         &["ls-files", "--others", "--exclude-standard", "-z"],
@@ -209,27 +283,75 @@ fn untracked(worktree: &Path) -> io::Result<Vec<FileChange>> {
     Ok(listing
         .split('\0')
         .filter(|path| !path.is_empty())
-        .map(|path| FileChange {
-            path: path.to_owned(),
-            added: fs::read(worktree.join(path)).map_or(0, |bytes| text_lines(&bytes)),
-            removed: 0,
-        })
+        .map(str::to_owned)
         .collect())
 }
 
+fn read_capped(path: &Path) -> io::Result<(Vec<u8>, bool)> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(UNTRACKED_DIFF_BYTE_CAP + 1)
+        .read_to_end(&mut bytes)?;
+    let truncated = bytes.len() as u64 > UNTRACKED_DIFF_BYTE_CAP;
+    bytes.truncate(UNTRACKED_DIFF_BYTE_CAP as usize);
+    Ok((bytes, truncated))
+}
+
+fn diffable_text(bytes: &[u8], truncated: bool) -> Option<&str> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(error) if truncated && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+pub(crate) fn new_file_diff(path: &str, bytes: &[u8], truncated: bool) -> String {
+    let mut diff = format!("diff --git a/{path} b/{path}\nnew file mode 100644\n");
+    let Some(text) = diffable_text(bytes, truncated) else {
+        diff.push_str(&format!("Binary files /dev/null and b/{path} differ\n"));
+        return diff;
+    };
+    if text.is_empty() {
+        return diff;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    diff.push_str(&format!(
+        "--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+        lines.len()
+    ));
+    for line in &lines {
+        diff.push('+');
+        diff.push_str(line);
+        diff.push('\n');
+    }
+    if truncated {
+        diff.push_str(&format!(
+            "\\ Truncated at {UNTRACKED_DIFF_BYTE_CAP} bytes\n"
+        ));
+    } else if !text.ends_with('\n') {
+        diff.push_str("\\ No newline at end of file\n");
+    }
+    diff
+}
+
+fn untracked_diff(worktree: &Path) -> String {
+    untracked_paths(worktree)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|path| {
+            let (bytes, truncated) = read_capped(&worktree.join(path)).ok()?;
+            Some(new_file_diff(path, &bytes, truncated))
+        })
+        .collect()
+}
+
 pub(crate) fn diff_stat(worktree: &Path, branch: &Branch) -> io::Result<DiffStat> {
-    let tracked = git_raw(
-        worktree,
-        &[
-            "diff",
-            "--numstat",
-            "-z",
-            "--no-renames",
-            &branch.base_commit,
-            "--",
-        ],
-    )?;
-    let mut files = parse_numstat(&tracked);
+    let mut files = tracked_changes(worktree, &[&branch.base_commit])?;
     files.extend(untracked(worktree)?);
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(DiffStat { files })
@@ -240,10 +362,12 @@ pub(crate) fn unified_diff(directory: &Path, branch: Option<&Branch>) -> io::Res
         Some(branch) => vec!["diff", "--no-color", &branch.base_commit, "--"],
         None => vec!["diff", "--no-color", "HEAD", "--"],
     };
-    match git_raw(directory, &args) {
-        Ok(text) => Ok(text),
-        Err(_) => git_raw(directory, &["diff", "--no-color"]),
-    }
+    let mut diff = match git_raw(directory, &args) {
+        Ok(text) => text,
+        Err(_) => git_raw(directory, &["diff", "--no-color"])?,
+    };
+    diff.push_str(&untracked_diff(directory));
+    Ok(diff)
 }
 
 pub(crate) fn current_branch(directory: &Path) -> Option<String> {
@@ -258,12 +382,8 @@ pub(crate) fn current_branch(directory: &Path) -> Option<String> {
 }
 
 pub(crate) fn working_tree_stat(directory: &Path) -> io::Result<DiffStat> {
-    let tracked = git_raw(
-        directory,
-        &["diff", "--numstat", "-z", "--no-renames", "HEAD", "--"],
-    )
-    .or_else(|_| git_raw(directory, &["diff", "--numstat", "-z", "--no-renames"]))?;
-    let mut files = parse_numstat(&tracked);
+    let mut files =
+        tracked_changes(directory, &["HEAD"]).or_else(|_| tracked_changes(directory, &[]))?;
     if let Ok(extra) = untracked(directory) {
         files.extend(extra);
     }
@@ -551,16 +671,19 @@ pub(crate) mod tests {
             [
                 FileChange {
                     path: "README".into(),
+                    status: ChangeStatus::Modified,
                     added: 3,
                     removed: 1
                 },
                 FileChange {
                     path: "binary.bin".into(),
+                    status: ChangeStatus::Added,
                     added: 0,
                     removed: 0
                 },
                 FileChange {
                     path: "λ-notes.md".into(),
+                    status: ChangeStatus::Added,
                     added: 2,
                     removed: 0
                 },
@@ -579,16 +702,119 @@ pub(crate) mod tests {
             [
                 FileChange {
                     path: "bin".into(),
+                    status: ChangeStatus::Modified,
                     added: 0,
                     removed: 0
                 },
                 FileChange {
                     path: "src/ü.rs".into(),
+                    status: ChangeStatus::Modified,
                     added: 3,
                     removed: 1
                 }
             ]
         );
+    }
+
+    fn first_session_repository(scratch: &Scratch) -> std::path::PathBuf {
+        let repository = scratch.0.join("repo");
+        git_repository(&repository);
+        configure_identity(&repository);
+        fs::write(repository.join("app.py"), "print('a')\nprint('b')\n").unwrap();
+        fs::write(repository.join("gone.txt"), "bye\n").unwrap();
+        git(&repository, &["add", "app.py", "gone.txt"]).unwrap();
+        git(&repository, &["commit", "-qm", "App"]).unwrap();
+        let appended: String = (0..4).map(|n| format!("print({n})\n")).collect();
+        fs::write(
+            repository.join("app.py"),
+            format!("print('a')\nprint('b')\n{appended}"),
+        )
+        .unwrap();
+        fs::remove_file(repository.join("gone.txt")).unwrap();
+        let tests: String = (0..41).map(|n| format!("assert {n} == {n}\n")).collect();
+        fs::write(repository.join("test_app.py"), tests).unwrap();
+        repository
+    }
+
+    #[test]
+    fn working_tree_stat_reports_pure_additions_to_tracked_files_as_modified() {
+        let scratch = Scratch::new("branch-status");
+        let repository = first_session_repository(&scratch);
+        let stat = working_tree_stat(&repository).unwrap();
+        assert_eq!(
+            stat.files,
+            [
+                FileChange {
+                    path: "app.py".into(),
+                    status: ChangeStatus::Modified,
+                    added: 4,
+                    removed: 0
+                },
+                FileChange {
+                    path: "gone.txt".into(),
+                    status: ChangeStatus::Deleted,
+                    added: 0,
+                    removed: 1
+                },
+                FileChange {
+                    path: "test_app.py".into(),
+                    status: ChangeStatus::Added,
+                    added: 41,
+                    removed: 0
+                },
+            ]
+        );
+        git(&repository, &["add", "test_app.py"]).unwrap();
+        let staged = working_tree_stat(&repository).unwrap();
+        assert_eq!(staged.files[2].status, ChangeStatus::Added);
+        assert_eq!(staged.files[2].added, 41);
+    }
+
+    #[test]
+    fn unified_diff_appends_untracked_files_after_tracked_changes() {
+        let scratch = Scratch::new("branch-unified");
+        let repository = first_session_repository(&scratch);
+        let diff = unified_diff(&repository, None).unwrap();
+        let tracked = diff.find("diff --git a/app.py b/app.py").unwrap();
+        let untracked = diff
+            .find("diff --git a/test_app.py b/test_app.py\nnew file mode 100644\n--- /dev/null\n+++ b/test_app.py\n@@ -0,0 +1,41 @@\n+assert 0 == 0\n")
+            .unwrap();
+        assert!(tracked < untracked);
+        assert!(diff.ends_with("+assert 40 == 40\n"));
+        assert_eq!(
+            diff[untracked..]
+                .lines()
+                .filter(|line| line.starts_with("+assert"))
+                .count(),
+            41
+        );
+    }
+
+    #[test]
+    fn untracked_binary_and_oversized_files_produce_safe_diffs() {
+        let scratch = Scratch::new("branch-binary");
+        let repository = scratch.0.join("repo");
+        git_repository(&repository);
+        fs::write(repository.join("image.bin"), [0u8, 159, 146, 150, 0, 1]).unwrap();
+        fs::write(repository.join("latin1.txt"), [b'c', b'a', b'f', 0xe9]).unwrap();
+        let line = "λ".repeat(40) + "\n";
+        let huge = line.repeat((UNTRACKED_DIFF_BYTE_CAP as usize / line.len()) + 50);
+        fs::write(repository.join("huge.txt"), &huge).unwrap();
+        let diff = unified_diff(&repository, None).unwrap();
+        assert!(diff.contains(
+            "diff --git a/image.bin b/image.bin\nnew file mode 100644\nBinary files /dev/null and b/image.bin differ\n"
+        ));
+        assert!(diff.contains("Binary files /dev/null and b/latin1.txt differ\n"));
+        let huge_section = &diff[diff.find("diff --git a/huge.txt").unwrap()..];
+        let huge_section = &huge_section[..huge_section.find("diff --git a/image.bin").unwrap()];
+        assert!(huge_section.len() < UNTRACKED_DIFF_BYTE_CAP as usize + 4096);
+        assert!(huge_section.contains(&format!("\\ Truncated at {UNTRACKED_DIFF_BYTE_CAP} bytes")));
+        assert_eq!(
+            new_file_diff("empty", b"", false),
+            "diff --git a/empty b/empty\nnew file mode 100644\n"
+        );
+        assert!(new_file_diff("tail", b"no newline", false)
+            .ends_with("+no newline\n\\ No newline at end of file\n"));
     }
 
     fn fake_gh(scratch: &Scratch) -> OsString {

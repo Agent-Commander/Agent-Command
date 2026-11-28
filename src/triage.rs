@@ -30,10 +30,24 @@ const SECRET_PREFIXES: [&str; 10] = [
 const MIN_OPAQUE_SECRET_CHARS: usize = 32;
 const TERMINAL_VARIABLES: [&str; 4] = ["TERM", "TERM_PROGRAM", "COLORTERM", "WT_SESSION"];
 
+const HELP_DETAILS: &str = "Collects a redacted diagnostic report: version, OS, terminal, settings,
+catalog, profile sign-in and usage state, checkpoints and the specialist roster.
+Credentials are never read and secret-like text is redacted.
+
+Options:
+  --json                       Print the report as JSON
+  --pipe claude|codex|gemini   Send the JSON report to that local CLI for a diagnosis
+  -h, --help                   Show this help";
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Options {
     pub(crate) json: bool,
     pub(crate) pipe: Option<Provider>,
+}
+
+pub(crate) fn wants_help(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
 }
 
 pub(crate) fn parse(args: &[String]) -> Result<Options, String> {
@@ -90,6 +104,10 @@ pub(crate) struct RosterEntry {
 }
 
 pub fn run(args: &[String]) -> io::Result<()> {
+    if wants_help(args) {
+        println!("{USAGE}\n\n{HELP_DETAILS}");
+        return Ok(());
+    }
     let options =
         parse(args).map_err(|usage| io::Error::new(io::ErrorKind::InvalidInput, usage))?;
     let report = collect(&LaunchConfig::from_env(), auth::root(), |profile| {
@@ -393,6 +411,17 @@ fn pipe(provider: Provider, report: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_flags_are_recognized_anywhere() {
+        let args = |values: &[&str]| -> Vec<String> {
+            values.iter().map(|value| (*value).to_owned()).collect()
+        };
+        assert!(wants_help(&args(&["--help"])));
+        assert!(wants_help(&args(&["-h"])));
+        assert!(wants_help(&args(&["--json", "-h"])));
+        assert!(!wants_help(&args(&["--json"])));
+    }
 
     #[test]
     fn options_parse_json_and_pipe_targets() {
