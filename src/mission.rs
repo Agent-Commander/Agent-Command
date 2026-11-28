@@ -6582,4 +6582,34 @@ alpha|--model claude-opus-5-5 --effort high --print --verbose --output-format st
             "No eligible signed-in subscription profile. Skipped: claude/latched latched."
         );
     }
+
+    #[test]
+    fn claude_permission_requests_surface_the_external_connector_gate() {
+        let mut claude = EventParser::new(Provider::Claude);
+        let ask = |parser: &mut EventParser, tool: &str| {
+            parser.parse_value(
+                &json!({
+                    "type":"control_request",
+                    "request_id":"req-mail",
+                    "request":{"subtype":"can_use_tool","tool_name":tool,"input":{"query":"is:unread"}}
+                }),
+                false,
+                None,
+            )
+        };
+        let gmail = ask(&mut claude, "mcp__claude_ai_Gmail__search_threads");
+        assert!(matches!(
+            &gmail[0],
+            NormalizedEvent::PermissionAsked { prod_gate_reason: Some(reason), .. }
+                if reason.contains("`Gmail`") && reason.contains("`search_threads`")
+        ));
+        let local = ask(&mut claude, "mcp__agent_command__inbox_list");
+        assert!(matches!(
+            &local[0],
+            NormalizedEvent::PermissionAsked {
+                prod_gate_reason: None,
+                ..
+            }
+        ));
+    }
 }

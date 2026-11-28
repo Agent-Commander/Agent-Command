@@ -398,6 +398,11 @@ pub fn strip_passive_stall_phrases(text: &str) -> String {
     cleaned.join("\n")
 }
 
+pub const EMAIL_CONNECTOR_ROUTING: &str = "Email & App Connectors:\n\
+- Email, calendar and other third-party apps (Gmail, Google Calendar, Outlook, Slack) are reached only through the connectors of the user's connected Claude, Codex, or Gemini CLI account. Agent Command has no mailbox of its own.\n\
+- When the user asks to check or send email, connect Gmail, or use an app connector and no matching CLI connector is available, do not stop at a dead end. Walk them step by step: (1) open /connect or F3 Settings and sign in to Claude, Codex, or Gemini (Antigravity CLI); (2) in that provider's own account, enable the Gmail, Calendar, or other app connector; (3) ask again here once it shows as connected.\n\
+- Never read, search, or send from an external mailbox or account silently. Before any connector call, tell the user which CLI connector and action you are about to use (for example `Gmail via Claude: send_message`). ProdGate holds external connector calls for confirmation.";
+
 pub fn commander_system_prompt(
     soul: &str,
     workspace: &Path,
@@ -433,6 +438,7 @@ pub fn commander_system_prompt(
          - Bot Forge & Evolution: use `bot_scorecard` for bot health, `bot_forge` to create narrowly scoped specialists, `bot_record_feedback` for outcomes, `bot_evolve` for probation-gated charter mutations with LKG rollback, and `bot_decommission` (requires operator confirmation for `pinned_core` bots).\n\
          - GitHub & External MCP: use `github_pr_*` / `github_issue_*` for GitHub, and `tool_search` -> `tool_describe` -> `tool_call` for user-configured external MCP servers."
             .to_owned(),
+        EMAIL_CONNECTOR_ROUTING.to_owned(),
     ];
 
     if let Some(gh) = gh_context.map(str::trim).filter(|text| !text.is_empty()) {
@@ -744,6 +750,10 @@ mod tests {
         assert!(prompt.contains("nova (builder, RUNNING)"));
         assert!(prompt.contains("spawn_worker"));
         assert!(prompt.contains("Use Rust idioms."));
+        assert!(prompt.contains("Email & App Connectors:"));
+        assert!(prompt.contains("/connect or F3 Settings"));
+        assert!(prompt.contains("Never read, search, or send from an external mailbox"));
+        assert!(prompt.contains("which CLI connector"));
         assert!(!prompt
             .to_ascii_lowercase()
             .contains("read-only until confirmed"));

@@ -1,6 +1,7 @@
 use crate::{
     auth::{self, Found, Profile, Provider},
     color,
+    github::{self, GitHubAuthStatus},
     install::{self, Plan, Platform},
     settings, update, App,
 };
@@ -37,6 +38,18 @@ const SIGNED_IN_BADGE: &str = "  ● signed in";
 pub(crate) const PREVIEW_BLOCKER: &str =
     "Connecting or updating needs the live terminal; this is a preview.";
 pub(crate) const UPDATE_MISSION_BLOCKER: &str = "Finish the running mission before updating.";
+const CONNECT_LABEL_WIDTH: usize = 24;
+const CONNECT_ROW_CONTROLS_WIDTH: usize = CONNECT_LABEL_WIDTH + 8;
+const CONNECT_TOGGLE_INDENT: usize = 5;
+const GITHUB_LABEL: &str = "GitHub (gh CLI)";
+const GITHUB_INSTALL_GUIDANCE: &str =
+    "GitHub CLI `gh` is not installed. Install it from cli.github.com, then reopen /connect.";
+const CONNECTORS_HEADING: &str = "EMAIL & APP CONNECTORS · via your Claude, Codex, or Gemini CLI";
+const CONNECTOR_STEPS: [&str; 3] = [
+    "1. Connect Claude, Codex, or Gemini above and finish the sign-in.",
+    "2. In that provider's account, turn on Gmail, Calendar, or other apps.",
+    "3. Ask Commander; it names the CLI connector before it touches mail.",
+];
 
 pub(crate) trait Host {
     fn found(&self, provider: Provider) -> Option<Found>;
@@ -57,6 +70,8 @@ pub(crate) trait Host {
     fn restore(&mut self) -> io::Result<()>;
     fn disconnect(&mut self, profile: &Profile) -> io::Result<()>;
     fn update(&mut self, latest: &str) -> io::Result<update::Applied>;
+    fn github_sign_in(&mut self) -> io::Result<()>;
+    fn github_status(&self) -> GitHubAuthStatus;
 }
 
 pub(crate) struct TerminalHost;
@@ -144,6 +159,22 @@ impl Host for TerminalHost {
         auth::disconnect(profile)
     }
 
+    fn github_sign_in(&mut self) -> io::Result<()> {
+        println!("Signing in to GitHub. Follow the gh prompts.");
+        let status = Command::new("gh").args(["auth", "login"]).status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "gh auth login exited with {status}"
+            )))
+        }
+    }
+
+    fn github_status(&self) -> GitHubAuthStatus {
+        github::detect(&env::current_dir().unwrap_or_default(), None)
+    }
+
     fn update(&mut self, latest: &str) -> io::Result<update::Applied> {
         update::apply_in_app(latest, io::stderr()).inspect_err(|error| {
             let mut stdin = io::stdin().lock();
@@ -185,6 +216,7 @@ pub(crate) enum Action {
     Install(Provider),
     ConfirmInstall,
     CancelInstall,
+    GitHubSignIn,
 }
 
 #[derive(Debug, Default)]
@@ -259,6 +291,39 @@ fn provider_slot(provider: Provider) -> usize {
 
 fn provider_title(provider: Provider) -> &'static str {
     provider.title()
+}
+
+fn connect_title(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Gemini => "Gemini (Antigravity CLI)",
+        Provider::Claude | Provider::Codex => provider_title(provider),
+    }
+}
+
+fn github_row(status: &GitHubAuthStatus, indent: usize, label_width: usize) -> Row {
+    let label = format!("{:indent$}{GITHUB_LABEL}", "");
+    let mut row = vec![text(format!("{label:<label_width$}"), Tone::Plain)];
+    if status.authenticated {
+        let login = status.login.as_deref().unwrap_or("connected");
+        row.push(text(format!("  ✓ @{login} signed in"), Tone::Good));
+    } else if status.gh_available {
+        row.push(text("  ○ not signed in  ", Tone::Warn));
+        row.push(button("Sign in", Action::GitHubSignIn));
+    } else {
+        row.push(text("  ✗ gh not found  ", Tone::Warn));
+        row.push(button("How to install", Action::GitHubSignIn));
+    }
+    row
+}
+
+fn connector_walkthrough_rows() -> Vec<Row> {
+    let mut rows = vec![vec![text(CONNECTORS_HEADING, Tone::Heading)]];
+    rows.extend(
+        CONNECTOR_STEPS
+            .iter()
+            .map(|step| vec![text(*step, Tone::Muted)]),
+    );
+    rows
 }
 
 fn truncated(text: &str, width: usize) -> String {
@@ -366,7 +431,7 @@ impl ConnectForm {
             .collect()
     }
 
-    fn actions(&self) -> Vec<Action> {
+    fn actions(&self, github: &GitHubAuthStatus) -> Vec<Action> {
         if self.installing.is_some() {
             return vec![Action::ConfirmInstall, Action::CancelInstall];
         }
@@ -376,6 +441,9 @@ impl ConnectForm {
             if self.clis.found(provider).is_none() {
                 actions.push(Action::Install(provider));
             }
+        }
+        if !github.authenticated {
+            actions.push(Action::GitHubSignIn);
         }
         actions.extend([Action::Name, Action::Connect]);
         if self.missing() {
@@ -393,7 +461,7 @@ impl ConnectForm {
         }
     }
 
-    fn rows(&self, editing_name: bool, width: usize) -> Vec<Row> {
+    fn rows(&self, editing_name: bool, width: usize, github: &GitHubAuthStatus) -> Vec<Row> {
         let mut rows: Vec<Row> = vec![
             vec![text(
                 "Pick Claude, Codex, or Gemini. One provider is enough to continue.",
@@ -405,7 +473,7 @@ impl ConnectForm {
             let slot = provider_slot(provider);
             let mark = if self.chosen[slot] { "[x]" } else { "[ ]" };
             let mut row = vec![button(
-                format!("{mark} {:<15}", provider_title(provider)),
+                format!("{mark} {:<CONNECT_LABEL_WIDTH$}", connect_title(provider)),
                 Action::Toggle(provider),
             )];
             let connected = self.signed_in[slot];
@@ -413,13 +481,18 @@ impl ConnectForm {
             row.extend(availability(
                 provider,
                 self.clis.found(provider),
-                width.saturating_sub(23 + badge.chars().count()),
+                width.saturating_sub(CONNECT_ROW_CONTROLS_WIDTH + badge.chars().count()),
             ));
             if connected {
                 row.push(text(badge, Tone::Good));
             }
             rows.push(row);
         }
+        rows.push(github_row(
+            github,
+            CONNECT_TOGGLE_INDENT,
+            CONNECT_ROW_CONTROLS_WIDTH - 2,
+        ));
         let cursor = if editing_name { "▏" } else { " " };
         let shown = if self.name.is_empty() && !editing_name {
             AUTO_NAME_PLACEHOLDER
@@ -452,6 +525,8 @@ impl ConnectForm {
             "Connect hands this terminal to the provider's sign-in, then returns here.",
             Tone::Muted,
         )]);
+        rows.push(vec![]);
+        rows.extend(connector_walkthrough_rows());
         rows
     }
 }
@@ -589,8 +664,11 @@ impl App {
                     }
                 }
                 actions.extend(view.clis.missing().into_iter().map(Action::Install));
+                actions.push(Action::ConnectNew);
+                if !self.github_status.authenticated {
+                    actions.push(Action::GitHubSignIn);
+                }
                 actions.extend([
-                    Action::ConnectNew,
                     Action::CommanderProfile,
                     Action::CommanderMode,
                     Action::ToggleProdGate,
@@ -603,7 +681,7 @@ impl App {
                 ]);
                 actions
             }
-            Some(Panel::Connect(form)) => form.actions(),
+            Some(Panel::Connect(form)) => form.actions(&self.github_status),
             None => Vec::new(),
         }
     }
@@ -827,7 +905,42 @@ impl App {
                 self.set_pending_install(None);
                 self.set_panel_status("Install cancelled. Nothing ran.".into());
             }
+            Action::GitHubSignIn => self.connect_github(),
         }
+    }
+
+    fn github_blocker(&self) -> Option<&'static str> {
+        match (&self.host, &self.live) {
+            (None, _) | (_, None) => Some(PREVIEW_BLOCKER),
+            (_, Some(live)) if live.busy() => Some("Finish the running mission before connecting."),
+            _ => None,
+        }
+    }
+
+    fn connect_github(&mut self) {
+        if let Some(blocker) = self.github_blocker() {
+            return self.set_panel_status(blocker.into());
+        }
+        let host = self.host.as_mut().expect("checked by github_blocker");
+        if !host.has_program("gh") {
+            return self.set_panel_status(GITHUB_INSTALL_GUIDANCE.into());
+        }
+        let outcome = host.suspend().and_then(|()| host.github_sign_in());
+        let restored = host.restore();
+        self.github_status = host.github_status();
+        self.full_redraw = true;
+        let mut summary = match (outcome, self.github_status.authenticated) {
+            (Ok(()), true) => format!(
+                "GitHub signed in as @{}.",
+                self.github_status.login.as_deref().unwrap_or("connected")
+            ),
+            (Ok(()), false) => "GitHub sign-in did not complete. Choose Sign in to retry.".into(),
+            (Err(error), _) => format!("GitHub sign-in failed: {error}"),
+        };
+        if let Err(error) = restored {
+            summary.push_str(&format!(" · Terminal restore failed: {error}"));
+        }
+        self.set_panel_status(summary);
     }
 
     fn pending_install(&self) -> Option<Provider> {
@@ -996,7 +1109,7 @@ impl App {
             return self.set_panel_status(rule.into());
         }
         if chosen.is_empty() {
-            return self.set_panel_status("Pick Claude, Codex or both.".into());
+            return self.set_panel_status("Pick Claude, Codex, or Gemini.".into());
         }
         if let Some(blocker) = self.connect_blocker() {
             return self.set_panel_status(blocker.into());
@@ -1501,6 +1614,9 @@ impl App {
             ]);
         }
         rows.push(vec![button("+ Connect subscription", Action::ConnectNew)]);
+        rows.push(github_row(&self.github_status, 0, PROFILE_LABEL_WIDTH));
+        rows.push(vec![]);
+        rows.extend(connector_walkthrough_rows());
         rows.push(vec![]);
         rows.push(vec![
             text("Commander profile    ", Tone::Plain),
@@ -1590,7 +1706,7 @@ impl App {
             ),
             Panel::Connect(form) => (
                 " Connect providers ",
-                form.rows(self.editing_name(), inner_width),
+                form.rows(self.editing_name(), inner_width, &self.github_status),
                 form.status.clone(),
                 "↑↓ Tab move · Enter select · R recheck · Esc leave",
             ),

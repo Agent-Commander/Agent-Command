@@ -294,13 +294,50 @@ fn state(root: &Path) -> io::Result<PathBuf> {
     crate::routing::state_directory(root)
 }
 
+const MODEL_USAGE: &str =
+    "agent-command model {show|pin PROVIDER PROFILE MODEL [EFFORT]|unpin PROVIDER PROFILE}";
+
+fn load_routing_override(root: &Path) -> io::Result<Option<String>> {
+    match auth::existing_private_state(root, crate::routing::STATE_DIRECTORY)? {
+        Some(state) => crate::routing::load_override(&state),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn show_lines(routing_override: Option<&str>, pins: &Pins) -> Vec<String> {
+    let routing = match routing_override {
+        Some(profile) => format!("Commander routing  {profile} (saved override)"),
+        None => "Commander routing  Auto (task difficulty and usage headroom)".to_owned(),
+    };
+    let mut lines = vec![
+        routing,
+        "Default model      provider default (each CLI's own model and effort)".to_owned(),
+    ];
+    let pinned: Vec<String> = pins
+        .iter()
+        .map(|pin| format!("  {} · {}", pin.profile, pin.label()))
+        .collect();
+    if pinned.is_empty() {
+        lines.push(
+            "Saved pins         none · agent-command model pin PROVIDER PROFILE MODEL [EFFORT]"
+                .to_owned(),
+        );
+    } else {
+        lines.push(format!("Saved pins         {}", pinned.len()));
+        lines.extend(pinned);
+    }
+    lines
+}
+
 pub(crate) fn run(args: &[String]) -> io::Result<()> {
     let root = auth::root()?;
     let text: Vec<&str> = args.iter().map(String::as_str).collect();
     match text.as_slice() {
         ["show"] => {
-            for pin in load_existing(&root)?.iter() {
-                println!("{} · {}", pin.profile, pin.label());
+            let routing_override = load_routing_override(&root)?;
+            let pins = load_existing(&root)?;
+            for line in show_lines(routing_override.as_deref(), &pins) {
+                println!("{line}");
             }
             Ok(())
         }
@@ -332,7 +369,7 @@ pub(crate) fn run(args: &[String]) -> io::Result<()> {
             Ok(())
         }
         _ => {
-            println!("agent-command model {{show|pin PROVIDER PROFILE MODEL [EFFORT]|unpin PROVIDER PROFILE}}");
+            println!("{MODEL_USAGE}");
             Ok(())
         }
     }
@@ -491,6 +528,30 @@ mod tests {
             pin("claude/a", "claude-opus-5-5", Some("high")),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn show_lines_name_routing_defaults_and_saved_pins() {
+        let empty = show_lines(None, &Pins::default());
+        assert_eq!(
+            empty,
+            vec![
+                "Commander routing  Auto (task difficulty and usage headroom)",
+                "Default model      provider default (each CLI's own model and effort)",
+                "Saved pins         none · agent-command model pin PROVIDER PROFILE MODEL [EFFORT]",
+            ]
+        );
+        let mut pins = Pins::default();
+        pins.set(Pin {
+            profile: "claude/work".into(),
+            model: "claude-opus-5-5".into(),
+            effort: Some("high".into()),
+        })
+        .unwrap();
+        let pinned = show_lines(Some("codex/team"), &pins);
+        assert_eq!(pinned[0], "Commander routing  codex/team (saved override)");
+        assert_eq!(pinned[2], "Saved pins         1");
+        assert_eq!(pinned[3], "  claude/work · claude-opus-5-5 high");
     }
 
     #[test]

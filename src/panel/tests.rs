@@ -28,6 +28,7 @@ struct Script {
     install_failure: Option<&'static str>,
     update_failure: Option<&'static str>,
     disconnect_failure: Option<&'static str>,
+    github_login_after_sign_in: Option<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +162,21 @@ impl Host for FakeHost {
         }
         script.signed.remove(&profile.to_string());
         auth::disconnect(profile)
+    }
+
+    fn github_sign_in(&mut self) -> io::Result<()> {
+        self.0.borrow_mut().calls.push("gh auth login".into());
+        Ok(())
+    }
+
+    fn github_status(&self) -> crate::github::GitHubAuthStatus {
+        let login = self.0.borrow().github_login_after_sign_in;
+        crate::github::GitHubAuthStatus {
+            authenticated: login.is_some(),
+            login: login.map(str::to_owned),
+            gh_available: true,
+            ..Default::default()
+        }
     }
 
     fn update(&mut self, latest: &str) -> io::Result<update::Applied> {
@@ -344,7 +360,7 @@ fn connect_suspends_signs_in_restores_and_shows_the_profile_without_restart() {
         let mut app = launched(&sandbox, &host);
         render(&mut app, width, height);
         if index == 0 {
-            for _ in 0..5 {
+            for _ in 0..6 {
                 press(&mut app, KeyCode::Tab);
             }
             assert!(app.editing_name());
@@ -1431,7 +1447,7 @@ fn connect_leaves_every_box_unchecked_when_all_installed_providers_are_signed_in
     app.open_connect(Origin::Direct);
     assert!(chosen(&app).is_empty());
     app.activate(Action::Connect);
-    assert_eq!(status(&app), "Pick Claude, Codex or both.");
+    assert_eq!(status(&app), "Pick Claude, Codex, or Gemini.");
     assert!(host.0.borrow().calls.is_empty());
 }
 
@@ -1566,4 +1582,114 @@ fn mode_command_sets_and_persists_the_commander_permission() {
     assert_eq!(app.notice, crate::permissions::COMMANDER_MODE_USAGE);
     let text = screen(&render(&mut app, 120, 40));
     assert!(text.contains("supervised · ProdGate on"), "{text}");
+}
+
+fn connector_walkthrough_visible(text: &str) {
+    assert!(text.contains(CONNECTORS_HEADING), "{text}");
+    for step in CONNECTOR_STEPS {
+        assert!(text.contains(step), "{step}\n{text}");
+    }
+}
+
+#[test]
+fn connect_labels_gemini_consistently_and_shows_github_and_the_connector_walkthrough() {
+    for (width, height) in SIZES {
+        let host = fake([true, true], &[]);
+        let mut app = preview(&host, LaunchConfig::default());
+        app.open_connect(Origin::Direct);
+        let text = screen(&render(&mut app, width, height));
+        assert!(
+            text.contains("Pick Claude, Codex, or Gemini. One provider is enough to continue."),
+            "{text}"
+        );
+        assert!(text.contains("[ ] Gemini (Antigravity CLI)"), "{text}");
+        assert!(text.contains("GitHub (gh CLI)"), "{text}");
+        assert!(text.contains("✗ gh not found"), "{text}");
+        assert!(has_hit(&app, Action::GitHubSignIn));
+        connector_walkthrough_visible(&text);
+        assert!(text.contains(" Cancel "), "{text}");
+        assert_inside(&app, width, height);
+
+        app.github_status.gh_available = true;
+        let text = screen(&render(&mut app, width, height));
+        assert!(text.contains("○ not signed in"), "{text}");
+        assert!(text.contains(" Sign in "), "{text}");
+
+        app.github_status.authenticated = true;
+        app.github_status.login = Some("octo".into());
+        let text = screen(&render(&mut app, width, height));
+        assert!(text.contains("✓ @octo signed in"), "{text}");
+        assert!(!has_hit(&app, Action::GitHubSignIn));
+    }
+}
+
+#[test]
+fn settings_shows_github_and_the_connector_walkthrough_near_subscriptions() {
+    for (width, height) in SIZES {
+        let host = fake([true, true], &[]);
+        let mut app = preview(&host, LaunchConfig::default());
+        app.github_status.gh_available = true;
+        press(&mut app, KeyCode::F(3));
+        let text = screen(&render(&mut app, width, height));
+        assert!(text.contains("GitHub (gh CLI)"), "{text}");
+        assert!(text.contains("○ not signed in"), "{text}");
+        connector_walkthrough_visible(&text);
+        assert!(text.contains("Commander profile"), "{text}");
+        assert!(has_hit(&app, Action::GitHubSignIn));
+        assert_inside(&app, width, height);
+    }
+}
+
+#[test]
+fn github_sign_in_is_refused_in_preview_without_running_gh() {
+    let host = fake([true, true], &[]);
+    let mut app = preview(&host, LaunchConfig::default());
+    app.github_status.gh_available = true;
+    app.open_connect(Origin::Direct);
+    render(&mut app, 80, 24);
+    let sign_in = hit(&app, Action::GitHubSignIn);
+    click(&mut app, sign_in);
+    assert_eq!(status(&app), PREVIEW_BLOCKER);
+    assert!(host.0.borrow().calls.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn github_sign_in_suspends_runs_gh_restores_and_shows_the_login() {
+    for (index, (width, height)) in SIZES.into_iter().enumerate() {
+        let sandbox = Sandbox::new(&format!("github-{width}"));
+        let host = fake([true, true], &[]);
+        host.0.borrow_mut().github_login_after_sign_in = Some("octo");
+        let mut app = launched(&sandbox, &host);
+        app.github_status.gh_available = true;
+        open(&mut app, index == 1);
+        render(&mut app, width, height);
+        let sign_in = hit(&app, Action::GitHubSignIn);
+        click(&mut app, sign_in);
+        assert_eq!(
+            host.0.borrow().calls,
+            ["suspend", "gh auth login", "restore"]
+        );
+        assert!(app.full_redraw);
+        assert_eq!(status(&app), "GitHub signed in as @octo.");
+        assert!(app.github_status.authenticated);
+        let text = screen(&render(&mut app, width, height));
+        assert!(text.contains("✓ @octo signed in"), "{text}");
+        assert!(!has_hit(&app, Action::GitHubSignIn));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn github_sign_in_without_gh_explains_how_to_install_and_runs_nothing() {
+    let sandbox = Sandbox::new("github-missing");
+    let host = fake([true, true], &[]);
+    host.0.borrow_mut().absent_programs = vec!["gh"];
+    let mut app = launched(&sandbox, &host);
+    app.open_connect(Origin::Direct);
+    render(&mut app, 80, 24);
+    let install = hit(&app, Action::GitHubSignIn);
+    click(&mut app, install);
+    assert_eq!(status(&app), GITHUB_INSTALL_GUIDANCE);
+    assert!(host.0.borrow().calls.is_empty());
 }
