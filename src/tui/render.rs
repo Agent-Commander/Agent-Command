@@ -75,6 +75,28 @@ pub(crate) fn truncate_width(text: &str, max_width: usize) -> String {
     out
 }
 
+pub(crate) fn truncate_path_width(path: &str, max_width: usize) -> String {
+    if display_width(path) <= max_width {
+        return path.to_owned();
+    }
+    let budget = max_width.saturating_sub(display_width("…"));
+    if budget == 0 {
+        return truncate_width(path, max_width);
+    }
+    let mut tail = Vec::new();
+    let mut used = 0usize;
+    for g in path.graphemes(true).rev() {
+        let gw = display_width(g);
+        if used + gw > budget {
+            break;
+        }
+        tail.push(g);
+        used += gw;
+    }
+    tail.reverse();
+    format!("…{}", tail.concat())
+}
+
 pub(crate) fn text_u16(text: &str) -> u16 {
     u16::try_from(display_width(text)).unwrap_or(u16::MAX)
 }
@@ -1022,7 +1044,7 @@ fn draw_change_row(frame: &mut Frame, rect: Rect, file: &ChangedFile, palette: &
     let stat = format!("+{} -{}", file.added, file.removed);
     let stat_w = display_width(&stat);
     let path_budget = w.saturating_sub(stat_w + 6).max(4);
-    let path_text = truncate_width(&file.path, path_budget);
+    let path_text = truncate_path_width(&file.path, path_budget);
     let pad = w
         .saturating_sub(4 + display_width(&path_text) + stat_w + 1)
         .max(1);
