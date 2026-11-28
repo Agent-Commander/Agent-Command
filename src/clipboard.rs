@@ -573,6 +573,7 @@ pub fn image_mime_for_path(path: &Path) -> Option<&'static str> {
         "jpg" | "jpeg" => Some("image/jpeg"),
         "webp" => Some("image/webp"),
         "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
         _ => None,
     }
 }
@@ -706,6 +707,16 @@ pub fn save_clipboard_png(
     })
 }
 
+const BMP_FILE_HEADER_LEN: usize = 14;
+
+fn bmp_file_as_png(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    if bytes.len() > BMP_FILE_HEADER_LEN && bytes.starts_with(b"BM") {
+        dib_to_png(&bytes[BMP_FILE_HEADER_LEN..])
+    } else {
+        Ok(bytes)
+    }
+}
+
 pub fn stage_image_file(
     source: &Path,
     base_root: Option<&Path>,
@@ -713,7 +724,7 @@ pub fn stage_image_file(
     let ext_mime = image_mime_for_path(source).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Unsupported image extension (expected png, jpg, jpeg, webp, or gif)",
+            "Unsupported image extension (expected png, jpg, jpeg, webp, gif, or bmp)",
         )
     })?;
     let meta = fs::metadata(source)?;
@@ -729,7 +740,7 @@ pub fn stage_image_file(
             "Image file exceeds 20 MiB attachment limit",
         ));
     }
-    let bytes = fs::read(source)?;
+    let bytes = bmp_file_as_png(fs::read(source)?)?;
     if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -920,6 +931,102 @@ pub fn sanitize_open_target(target: &str, workspace: Option<&Path>) -> io::Resul
     Ok(OpenTarget::LocalPath(canonical))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalCopyFallback {
+    pub copied: String,
+    pub osc52: String,
+    pub notice: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenOutcome {
+    Opened(OpenTarget),
+    CopiedToTerminal(TerminalCopyFallback),
+}
+
+pub fn osc52_for_current_terminal(text: &str) -> String {
+    let in_tmux = env::var_os("TMUX").is_some();
+    let in_screen = !in_tmux
+        && env::var("TERM")
+            .map(|term| term.starts_with("screen"))
+            .unwrap_or(false);
+    encode_osc52_for_terminal(text, in_tmux, in_screen)
+}
+
+pub fn desktop_session_missing(os: &str, has_display: bool, in_ssh: bool) -> bool {
+    match os {
+        "windows" => false,
+        "macos" => in_ssh,
+        _ => !has_display,
+    }
+}
+
+fn current_desktop_session_missing() -> bool {
+    let has_display = env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some();
+    let in_ssh = env::var_os("SSH_CONNECTION").is_some() || env::var_os("SSH_TTY").is_some();
+    desktop_session_missing(env::consts::OS, has_display, in_ssh)
+}
+
+pub fn open_with_desktop(target: &OpenTarget) -> io::Result<()> {
+    if env::var_os(DISABLE_OPEN_ENV).is_some() {
+        return Ok(());
+    }
+    if current_desktop_session_missing() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no desktop session for xdg-open/open (headless, SSH or tmux)",
+        ));
+    }
+    open_target_platform(target)
+}
+
+fn opener_is_missing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
+    )
+}
+
+fn open_target_text(target: &OpenTarget) -> String {
+    match target {
+        OpenTarget::Url(url) => url.clone(),
+        OpenTarget::LocalPath(path) => path.display().to_string(),
+    }
+}
+
+pub fn terminal_copy_fallback(target: &OpenTarget, reason: &io::Error) -> TerminalCopyFallback {
+    let copied = open_target_text(target);
+    let noun = match target {
+        OpenTarget::Url(_) => "URL",
+        OpenTarget::LocalPath(_) => "path",
+    };
+    TerminalCopyFallback {
+        osc52: osc52_for_current_terminal(&copied),
+        notice: format!(
+            "No desktop opener available ({reason}). Copied {noun} via OSC 52: {copied}"
+        ),
+        copied,
+    }
+}
+
+pub fn open_external_or_copy<F>(
+    target: &str,
+    workspace: Option<&Path>,
+    opener: F,
+) -> io::Result<OpenOutcome>
+where
+    F: FnOnce(&OpenTarget) -> io::Result<()>,
+{
+    let validated = sanitize_open_target(target, workspace)?;
+    match opener(&validated) {
+        Ok(()) => Ok(OpenOutcome::Opened(validated)),
+        Err(error) if opener_is_missing(&error) => Ok(OpenOutcome::CopiedToTerminal(
+            terminal_copy_fallback(&validated, &error),
+        )),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn open_external(target: &str, workspace: Option<&Path>) -> io::Result<OpenTarget> {
     let validated = sanitize_open_target(target, workspace)?;
     if env::var_os(DISABLE_OPEN_ENV).is_some() {
@@ -932,6 +1039,60 @@ pub fn open_external(target: &str, workspace: Option<&Path>) -> io::Result<OpenT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_session_detection_flags_headless_linux_and_ssh_macos() {
+        assert!(desktop_session_missing("linux", false, false));
+        assert!(!desktop_session_missing("linux", true, true));
+        assert!(desktop_session_missing("macos", true, true));
+        assert!(!desktop_session_missing("macos", false, false));
+        assert!(!desktop_session_missing("windows", false, true));
+    }
+
+    #[test]
+    fn open_external_or_copy_falls_back_only_when_opener_is_missing() {
+        let url = "https://example.com/a";
+        let copied = open_external_or_copy(url, None, |_| {
+            Err(io::Error::new(io::ErrorKind::NotFound, "xdg-open missing"))
+        })
+        .unwrap();
+        let OpenOutcome::CopiedToTerminal(fallback) = copied else {
+            panic!("expected OSC 52 fallback");
+        };
+        assert_eq!(fallback.copied, url);
+        assert!(fallback
+            .osc52
+            .contains(&format!("\x1b]52;c;{}\x07", base64_encode(url.as_bytes()))));
+        assert!(fallback.notice.contains("xdg-open missing"));
+        assert!(fallback.notice.ends_with(url));
+
+        let opened = open_external_or_copy(url, None, |_| Ok(())).unwrap();
+        assert_eq!(opened, OpenOutcome::Opened(OpenTarget::Url(url.into())));
+
+        let failed = open_external_or_copy(url, None, |_| Err(io::Error::other("boom")));
+        assert!(failed.is_err());
+        assert!(open_external_or_copy("javascript:alert(1)", None, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn bmp_file_is_staged_as_png_attachment() {
+        let dir = std::env::temp_dir().join(format!("ac-bmp-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let dib = build_test_dib_24(2, 2, &[(1, 2, 3), (4, 5, 6), (7, 8, 9), (10, 11, 12)]);
+        let mut bmp = b"BM".to_vec();
+        bmp.extend_from_slice(&((14 + dib.len()) as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&dib);
+        let source = dir.join("shot.bmp");
+        fs::write(&source, bmp).unwrap();
+        assert_eq!(image_mime_for_path(&source), Some("image/bmp"));
+        let saved = stage_image_file(&source, Some(&dir.join("state"))).unwrap();
+        assert_eq!(saved.mime_type, "image/png");
+        assert_eq!((saved.width, saved.height), (Some(2), Some(2)));
+        assert_eq!(saved.label, "shot.bmp");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn build_test_dib_24(width: u32, height: i32, bgr_pixels: &[(u8, u8, u8)]) -> Vec<u8> {
         let abs_h = height.unsigned_abs() as usize;

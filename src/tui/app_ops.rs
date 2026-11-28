@@ -1,5 +1,6 @@
 use std::{
-    path::PathBuf,
+    io,
+    path::{Path, PathBuf},
     sync::{atomic::AtomicBool, mpsc, Arc},
     time::{Duration, Instant},
 };
@@ -1379,8 +1380,14 @@ impl App {
              - `Shift+Enter` / `Alt+Enter` / `Ctrl+J` — Multiline newline\n\
              - `Enter` / `Ctrl+Enter` — Send (or Queue / Steer while running)\n\
              - `Esc×2` — Cancel active turn cleanly\n\
-             - `F2` profile · `F3` settings · `F6` update · `!cmd` local shell · `Ctrl+X e` `$EDITOR`\n",
+             - `F2` profile · `F3` settings · `F6` update · `!cmd` local shell\n",
         );
+        md.push_str(&format!(
+            "- `{}` — Edit the prompt draft in `$EDITOR`\n\
+             - `/open <path>` — Open a workspace file in `$EDITOR` (or `Enter` on a focused CHANGES row)\n\
+             - `/attach <path>` — Attach a local image or text file without the host clipboard\n",
+            crate::editor::EXTERNAL_EDITOR_KEYS
+        ));
         self.transcript.push(TranscriptEntry::AssistantMarkdown {
             speaker: "Help".into(),
             markdown: md,
@@ -1403,6 +1410,162 @@ impl App {
         self.input = self.composer.text().to_owned();
         self.refresh_autocomplete();
         self.notice = "Updated draft from $EDITOR.".into();
+    }
+
+    pub fn take_external_file_request(&mut self) -> Option<PathBuf> {
+        self.external_file_request.take()
+    }
+
+    pub(crate) fn workspace_root(&self) -> PathBuf {
+        self.live
+            .as_ref()
+            .map(|live| live.workspace.clone())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub(crate) fn open_workspace_file(&mut self, raw: &str) {
+        let root = self.workspace_root();
+        self.queue_open_file(&root, raw);
+    }
+
+    fn queue_open_file(&mut self, root: &Path, raw: &str) {
+        match resolve_workspace_file(root, raw) {
+            Ok(path) => {
+                self.notice = format!("Opening {} in $EDITOR…", display_relative(root, &path));
+                self.external_file_request = Some(path);
+            }
+            Err(reason) => self.warn(reason),
+        }
+    }
+
+    pub fn finish_external_file_edit(&mut self, path: &Path, result: io::Result<bool>) {
+        let label = display_relative(&self.changes_root(), path);
+        self.notice = match result {
+            Ok(true) => format!("Closed {label} in $EDITOR · CHANGES refreshed."),
+            Ok(false) => format!("$EDITOR exited with an error for {label} · CHANGES refreshed."),
+            Err(error) => format!("Cannot launch $EDITOR for {label}: {error}"),
+        };
+        self.refresh_changes_after_edit();
+    }
+
+    fn refresh_changes_after_edit(&mut self) {
+        if self.selected > 0 && self.crew[self.selected].workspace.is_some() {
+            self.crew[self.selected].refresh_changes();
+        }
+        if let Some(tx) = self.bg_tx.clone() {
+            events::spawn_git_refresh(self.workspace_root(), tx);
+        }
+    }
+
+    fn changes_root(&self) -> PathBuf {
+        let member = &self.crew[self.selected];
+        match (&member.workspace, &member.changes) {
+            (Some(workspace), Some(_)) if self.selected > 0 => workspace.path.clone(),
+            _ => self.workspace_root(),
+        }
+    }
+
+    pub(crate) fn focused_change_index(&self) -> Option<usize> {
+        let index = self.rail_change_focus?;
+        (index < self.visible_changes().len()).then_some(index)
+    }
+
+    pub(crate) fn move_rail_focus(&mut self, forward: bool) {
+        let change_count = self.visible_changes().len();
+        if let Some(index) = self.focused_change_index() {
+            self.rail_change_focus = match (forward, index) {
+                (true, _) => Some((index + 1).min(change_count - 1)),
+                (false, 0) => None,
+                (false, _) => Some(index - 1),
+            };
+            return;
+        }
+        self.rail_change_focus = None;
+        let prev = self.selected;
+        self.step_selection(forward);
+        if self.selected != prev {
+            let target = self.selected;
+            self.selected = prev;
+            self.select_member_thread(target);
+        } else if forward && change_count > 0 {
+            self.rail_change_focus = Some(0);
+        }
+    }
+
+    pub(crate) fn open_change_entry(&mut self, index: usize) {
+        let Some(file) = self.visible_changes().into_iter().nth(index) else {
+            return;
+        };
+        let root = self.changes_root();
+        self.queue_open_file(&root, &file.path);
+    }
+
+    pub(crate) fn attach_path(&mut self, raw: Option<&str>) {
+        let Some(raw) = raw.map(unquote_path).filter(|raw| !raw.is_empty()) else {
+            self.show_attach_hint();
+            return;
+        };
+        let root = self.workspace_root();
+        let path = match resolve_attachment_path(&root, raw) {
+            Ok(path) => path,
+            Err(reason) => return self.warn(reason),
+        };
+        let label = display_relative(&root, &path);
+        if clipboard::image_mime_for_path(&path).is_some() {
+            let state_root = self
+                .live
+                .as_ref()
+                .and_then(|live| live.profile_root.clone());
+            match clipboard::stage_image_file(&path, state_root.as_deref()) {
+                Ok(saved) => self.attach_saved_image(saved),
+                Err(error) => self.warn(format!("Cannot attach image `{label}`: {error}")),
+            }
+            return;
+        }
+        match read_text_attachment(&path) {
+            Ok(content) => {
+                self.rail_focused = false;
+                self.left_focused = false;
+                self.editing = true;
+                let chunk = self.composer.attach_text_file(&label, &content);
+                self.input = self.composer.text().to_owned();
+                self.refresh_autocomplete();
+                self.notice = format!("Attached {label} ({} lines)", chunk.line_count);
+            }
+            Err(reason) => self.warn(format!("Cannot attach `{label}`: {reason}")),
+        }
+    }
+
+    fn show_attach_hint(&mut self) {
+        let files = crate::tui::workspace_mention_paths(&self.workspace_root());
+        let sample = if files.is_empty() {
+            "no workspace files found".to_owned()
+        } else {
+            let shown: Vec<&str> = files.iter().take(8).map(String::as_str).collect();
+            let more = files.len().saturating_sub(shown.len());
+            let suffix = if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            };
+            format!("{}{suffix}", shown.join(", "))
+        };
+        let text = format!(
+            "Usage: /attach <path> attaches a local image (png, jpg, jpeg, webp, gif, bmp) or text file to the next message. Alt+V pastes a clipboard image. Workspace files: {sample}"
+        );
+        self.transcript.push(TranscriptEntry::SystemNotice {
+            level: NoticeLevel::Info,
+            text,
+        });
+        self.notice = "Usage: /attach <path> · Alt+V pastes a clipboard image".into();
+    }
+
+    fn warn(&mut self, text: String) {
+        self.transcript.push(TranscriptEntry::SystemNotice {
+            level: NoticeLevel::Warning,
+            text: text.clone(),
+        });
+        self.notice = text;
     }
 
     pub fn take_relaunch_executable(&mut self) -> Option<PathBuf> {
@@ -1949,11 +2112,41 @@ impl App {
             self.notice = "No clickable links visible in chat.".into();
             return;
         };
+        let target = target.clone();
+        self.open_link_target(&target);
+    }
+
+    pub(crate) fn open_link_target(&mut self, target: &str) {
         let workspace = self.live.as_ref().map(|live| live.workspace.clone());
-        match clipboard::open_external(target, workspace.as_deref()) {
-            Ok(_) => self.notice = format!("Opened {target}"),
+        let outcome = clipboard::open_external_or_copy(
+            target,
+            workspace.as_deref(),
+            clipboard::open_with_desktop,
+        );
+        self.apply_open_outcome(target, outcome);
+    }
+
+    pub(crate) fn apply_open_outcome(
+        &mut self,
+        target: &str,
+        outcome: io::Result<clipboard::OpenOutcome>,
+    ) {
+        match outcome {
+            Ok(clipboard::OpenOutcome::Opened(_)) => self.notice = format!("Opened {target}"),
+            Ok(clipboard::OpenOutcome::CopiedToTerminal(fallback)) => {
+                self.pending_terminal_output.push(fallback.osc52);
+                self.transcript.push(TranscriptEntry::SystemNotice {
+                    level: NoticeLevel::Info,
+                    text: fallback.notice.clone(),
+                });
+                self.notice = fallback.notice;
+            }
             Err(error) => self.notice = format!("Cannot open {target}: {error}"),
         }
+    }
+
+    pub fn take_pending_terminal_output(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_terminal_output)
     }
 
     fn cancel_vault_modal(&mut self) {
@@ -2421,7 +2614,10 @@ impl App {
                 }
                 KeyCode::Char('x') => {
                     self.leader_armed_at = Some(Instant::now());
-                    self.notice = "Leader Ctrl+X: e $EDITOR · d diff · b rail · m profile".into();
+                    self.notice = format!(
+                        "Leader Ctrl+X: e $EDITOR · d diff · b rail · m profile · {}",
+                        crate::editor::OPEN_FILE_HINT
+                    );
                     return;
                 }
                 KeyCode::Char('l') => {
@@ -2519,30 +2715,23 @@ impl App {
         if self.rail_focused {
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    let prev = self.selected;
-                    self.step_selection(false);
-                    if self.selected != prev {
-                        let target = self.selected;
-                        self.selected = prev;
-                        self.select_member_thread(target);
-                    }
+                    self.move_rail_focus(false);
                     return;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    let prev = self.selected;
-                    self.step_selection(true);
-                    if self.selected != prev {
-                        let target = self.selected;
-                        self.selected = prev;
-                        self.select_member_thread(target);
-                    }
+                    self.move_rail_focus(true);
                     return;
                 }
                 KeyCode::Home => {
+                    self.rail_change_focus = None;
                     self.select_member_thread(0);
                     return;
                 }
                 KeyCode::Enter => {
+                    if let Some(index) = self.focused_change_index() {
+                        self.open_change_entry(index);
+                        return;
+                    }
                     self.rail_focused = false;
                     self.editing = true;
                     return;
@@ -2557,6 +2746,7 @@ impl App {
                 }
                 _ => {
                     self.rail_focused = false;
+                    self.rail_change_focus = None;
                     self.editing = true;
                 }
             }
@@ -2570,6 +2760,16 @@ impl App {
                 }
                 KeyCode::Down => {
                     self.autocomplete.move_down();
+                    return;
+                }
+                KeyCode::Enter
+                    if key.modifiers.is_empty()
+                        && self.autocomplete.inserts_mention_on_enter(&self.composer) =>
+                {
+                    if self.autocomplete.apply_to(&mut self.composer) {
+                        self.input = self.composer.text().to_owned();
+                        self.refresh_autocomplete();
+                    }
                     return;
                 }
                 _ => {}
@@ -2598,6 +2798,7 @@ impl App {
                 self.input = self.composer.text().to_owned();
                 self.refresh_autocomplete();
             }
+            EditorAction::CursorMoved => self.refresh_autocomplete(),
             EditorAction::None => {}
         }
     }
@@ -2849,13 +3050,7 @@ impl App {
                     self.select_member_thread(idx);
                 }
             }
-            TranscriptHitAction::OpenLink { target } => {
-                let workspace = self.live.as_ref().map(|live| live.workspace.clone());
-                match clipboard::open_external(&target, workspace.as_deref()) {
-                    Ok(_) => self.notice = format!("Opened {target}"),
-                    Err(error) => self.notice = format!("Cannot open {target}: {error}"),
-                }
-            }
+            TranscriptHitAction::OpenLink { target } => self.open_link_target(&target),
         }
     }
 
@@ -3053,6 +3248,99 @@ impl App {
             }
         }
     }
+}
+
+pub(crate) const MAX_TEXT_ATTACHMENT_BYTES: u64 = 256 * 1024;
+
+fn unquote_path(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+}
+
+fn candidate_path(root: &Path, raw: &str) -> PathBuf {
+    let raw = unquote_path(raw);
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+pub(crate) fn resolve_attachment_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
+    let candidate = candidate_path(root, raw);
+    let path = std::fs::canonicalize(&candidate)
+        .map_err(|error| format!("Cannot attach `{}`: {error}", unquote_path(raw)))?;
+    if !path.is_file() {
+        return Err(format!(
+            "Cannot attach `{}`: not a regular file",
+            unquote_path(raw)
+        ));
+    }
+    Ok(path)
+}
+
+pub(crate) fn resolve_workspace_file(root: &Path, raw: &str) -> Result<PathBuf, String> {
+    let shown = unquote_path(raw);
+    if shown.is_empty() {
+        return Err(specialists::OPEN_USAGE.into());
+    }
+    let workspace = std::fs::canonicalize(root)
+        .map_err(|error| format!("Cannot open `{shown}`: workspace unavailable ({error})"))?;
+    let path = std::fs::canonicalize(candidate_path(root, raw))
+        .map_err(|_| format!("Cannot open `{shown}`: file not found in workspace"))?;
+    if !path.starts_with(&workspace) {
+        return Err(format!(
+            "Cannot open `{shown}`: path is outside the workspace"
+        ));
+    }
+    if !path.is_file() {
+        return Err(format!("Cannot open `{shown}`: not a regular file"));
+    }
+    Ok(path)
+}
+
+fn display_relative(root: &Path, path: &Path) -> String {
+    let relative = std::fs::canonicalize(root)
+        .ok()
+        .and_then(|root| path.strip_prefix(root).ok().map(Path::to_path_buf));
+    match relative {
+        Some(relative) if !relative.as_os_str().is_empty() => relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+        _ => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string()),
+    }
+}
+
+pub(crate) fn read_text_attachment(path: &Path) -> Result<String, String> {
+    let size = std::fs::metadata(path)
+        .map_err(|error| error.to_string())?
+        .len();
+    if size > MAX_TEXT_ATTACHMENT_BYTES {
+        return Err(format!(
+            "file is {} KiB; the text attachment limit is {} KiB",
+            size.div_ceil(1024),
+            MAX_TEXT_ATTACHMENT_BYTES / 1024
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    if bytes.contains(&0) {
+        return Err("binary files cannot be attached as text".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8 text".into())
 }
 
 #[cfg(test)]
@@ -4160,5 +4448,322 @@ mod tests {
 
         first.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ac-fu1-{tag}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn rendered_text(app: &mut App, w: u16, h: u16) -> String {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn typing_mention_opens_file_popup_and_tab_inserts_path() {
+        let dir = temp_workspace("mention");
+        std::fs::write(dir.join("app.py"), "print('hi')\n").unwrap();
+        let mut app = App {
+            live: Some(crate::Live::new(dir.clone(), Vec::new(), None)),
+            ..App::default()
+        };
+        for ch in "Inspect @app".chars() {
+            app.handle_key_single_canvas(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(app.autocomplete.is_open());
+        assert_eq!(
+            app.autocomplete
+                .selected_item()
+                .map(|item| item.value.as_str()),
+            Some("app.py")
+        );
+        let screen = rendered_text(&mut app, 100, 30);
+        assert!(screen.contains("@app.py"), "{screen}");
+        app.handle_key_single_canvas(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.composer.text(), "Inspect @app.py ");
+        assert!(!app.autocomplete.is_open());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mention_popup_follows_cursor_moves_and_enter_inserts_or_submits() {
+        let dir = temp_workspace("mention-enter");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.join("src/app.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("node_modules/pkg/app.js"), "x").unwrap();
+        let mut app = App {
+            live: Some(crate::Live::new(dir.clone(), Vec::new(), None)),
+            ..App::default()
+        };
+        for ch in "see @src/ap now".chars() {
+            app.handle_key_single_canvas(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(!app.autocomplete.is_open());
+        for _ in 0.." now".len() {
+            app.handle_key_single_canvas(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        }
+        assert!(app.autocomplete.is_open());
+        let values: Vec<&str> = app
+            .autocomplete
+            .items()
+            .iter()
+            .map(|i| i.value.as_str())
+            .collect();
+        assert!(values.contains(&"src/app.rs"), "{values:?}");
+        assert!(
+            !values.iter().any(|v| v.contains("node_modules")),
+            "{values:?}"
+        );
+        app.handle_key_single_canvas(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.composer.text(), "see @src/app.rs  now");
+        app.handle_key_single_canvas(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        app.composer.clear();
+        for ch in "@cla".chars() {
+            app.handle_key_single_canvas(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(app.autocomplete.is_open());
+        app.handle_key_single_canvas(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.autocomplete.is_open());
+        assert_eq!(app.composer.text(), "@cla");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attach_command_adds_png_and_text_chips_and_reports_missing_paths() {
+        let dir = temp_workspace("attach");
+        let png = clipboard::encode_rgba_to_png(2, 2, &[0x22; 16]).unwrap();
+        std::fs::write(dir.join("shot.png"), png).unwrap();
+        std::fs::write(dir.join("app.py"), "print('hello')\nprint('bye')\n").unwrap();
+        let mut live = crate::Live::new(dir.clone(), Vec::new(), None);
+        live.profile_root = Some(dir.join("state"));
+        let mut app = App {
+            live: Some(live),
+            ..App::default()
+        };
+
+        app.submit_text("/attach shot.png".into());
+        assert_eq!(app.composer.images().len(), 1, "{}", app.notice);
+        assert!(app.composer.text().contains("[Image #1 · shot.png]"));
+
+        app.submit_text("/attach app.py".into());
+        assert!(
+            app.notice.contains("Attached app.py (2 lines)"),
+            "{}",
+            app.notice
+        );
+        assert_eq!(app.composer.file_attachments().count(), 1);
+        assert!(app.composer.text().contains("[File #1 · app.py (2 lines)]"));
+        let screen = rendered_text(&mut app, 120, 30);
+        assert!(screen.contains("[Image #1 · shot.png]"), "{screen}");
+        assert!(screen.contains("[File #1 · app.py"), "{screen}");
+
+        app.composer.insert_str("explain");
+        let submission = app.composer.take_submission_with_images().unwrap();
+        assert_eq!(submission.images.len(), 1);
+        assert!(submission.text.contains("Attached file `app.py`"));
+        assert!(submission.text.contains("print('hello')"));
+        assert!(!submission.text.contains("[File #1"));
+
+        app.submit_text("/attach missing.txt".into());
+        assert!(
+            app.notice.contains("Cannot attach `missing.txt`"),
+            "{}",
+            app.notice
+        );
+        assert!(app.composer.is_empty());
+
+        app.submit_text("/attach".into());
+        assert!(app.notice.contains("/attach <path>"));
+        assert!(app.notice.contains("Alt+V"));
+        let hint = app.transcript.entries.iter().any(|entry| {
+            matches!(entry, TranscriptEntry::SystemNotice { text, .. } if text.contains("app.py") && text.contains("Usage: /attach"))
+        });
+        assert!(hint);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_attachment_rejects_binary_and_oversized_files() {
+        let dir = temp_workspace("attach-guard");
+        std::fs::write(dir.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+        let big = "x".repeat(MAX_TEXT_ATTACHMENT_BYTES as usize + 1);
+        std::fs::write(dir.join("big.log"), big).unwrap();
+        assert!(read_text_attachment(&dir.join("blob.bin"))
+            .unwrap_err()
+            .contains("binary"));
+        assert!(read_text_attachment(&dir.join("big.log"))
+            .unwrap_err()
+            .contains("limit"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_ctrl_o_copies_url_with_osc52_and_explains_missing_opener() {
+        let mut app = App::default();
+        let url = "https://example.com/very/long/path?query=1";
+        let outcome = clipboard::open_external_or_copy(url, None, |_| {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "No such file or directory (os error 2)",
+            ))
+        });
+        app.apply_open_outcome(url, outcome);
+        let written = app.take_pending_terminal_output();
+        assert_eq!(written.len(), 1);
+        let encoded = clipboard::base64_encode(url.as_bytes());
+        assert!(
+            written[0].contains(&format!("]52;c;{encoded}")),
+            "{:?}",
+            written[0]
+        );
+        assert!(
+            app.notice.contains("No desktop opener available"),
+            "{}",
+            app.notice
+        );
+        assert!(app.notice.contains("OSC 52"));
+        assert!(app.notice.ends_with(url));
+        assert!(app.transcript.entries.iter().any(|entry| {
+            matches!(entry, TranscriptEntry::SystemNotice { text, .. } if text.contains(url))
+        }));
+        assert!(app.take_pending_terminal_output().is_empty());
+    }
+
+    #[test]
+    fn open_command_and_enter_on_changes_queue_workspace_file_for_editor() {
+        let dir = temp_workspace("open");
+        std::fs::write(dir.join("app.py"), "print(1)\n").unwrap();
+        let outside = temp_workspace("open-outside");
+        std::fs::write(outside.join("secret.txt"), "x").unwrap();
+        let mut app = App {
+            live: Some(crate::Live::new(dir.clone(), Vec::new(), None)),
+            ..App::default()
+        };
+        let expected = std::fs::canonicalize(dir.join("app.py")).unwrap();
+
+        app.submit_text("/open app.py".into());
+        assert_eq!(app.take_external_file_request(), Some(expected.clone()));
+        assert!(app.take_external_editor_request().is_none());
+        assert!(
+            app.notice.contains("Opening app.py in $EDITOR"),
+            "{}",
+            app.notice
+        );
+
+        app.submit_text("/open missing.py".into());
+        assert!(app.take_external_file_request().is_none());
+        assert!(app.notice.contains("file not found"), "{}", app.notice);
+
+        let escape = outside.join("secret.txt").to_string_lossy().into_owned();
+        app.submit_text(format!("/open {escape}"));
+        assert!(app.take_external_file_request().is_none());
+        assert!(
+            app.notice.contains("outside the workspace"),
+            "{}",
+            app.notice
+        );
+
+        app.submit_text("/open".into());
+        assert!(app.notice.contains("Usage: /open PATH"), "{}", app.notice);
+
+        app.turn_changes = vec![ChangedFile {
+            status: "M".into(),
+            path: "app.py".into(),
+            added: 1,
+            removed: 0,
+        }];
+        app.rail_open = true;
+        app.rail_focused = true;
+        app.handle_key_single_canvas(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.focused_change_index(), Some(0));
+        let screen = rendered_text(&mut app, 140, 40);
+        assert!(screen.contains("CHANGES (1)"), "{screen}");
+        app.handle_key_single_canvas(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.take_external_file_request(), Some(expected.clone()));
+        assert!(app.composer.is_empty());
+        assert!(app.take_external_editor_request().is_none());
+
+        app.finish_external_file_edit(&expected, Ok(true));
+        assert!(
+            app.notice.contains("Closed app.py in $EDITOR"),
+            "{}",
+            app.notice
+        );
+        assert!(app.notice.contains("CHANGES refreshed"));
+
+        app.handle_key_single_canvas(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.focused_change_index(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn editor_hints_match_across_composer_palette_help_and_leader() {
+        let hint = crate::editor::EXTERNAL_EDITOR_HINT;
+        assert!(hint.starts_with(crate::editor::EXTERNAL_EDITOR_KEYS));
+        assert_eq!(hint, "Ctrl+G / Ctrl+X e: $EDITOR");
+
+        let mut app = App::default();
+        let screen = rendered_text(&mut app, 160, 30);
+        assert!(screen.contains(hint), "{screen}");
+
+        let items = crate::tui::build_palette_items(
+            &app.crew,
+            &[],
+            crate::tui::PaletteState {
+                rail_open: true,
+                left_panel_open: false,
+                update_available: None,
+            },
+        );
+        let editor_item = items
+            .iter()
+            .find(|item| item.id == "editor.external")
+            .unwrap();
+        assert_eq!(editor_item.shortcut, crate::editor::EXTERNAL_EDITOR_KEYS);
+        assert!(editor_item.detail.contains(crate::editor::OPEN_FILE_HINT));
+
+        app.show_help_in_transcript();
+        let help = app
+            .transcript
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                TranscriptEntry::AssistantMarkdown { markdown, .. } => Some(markdown.clone()),
+                _ => None,
+            });
+        let help = help.unwrap();
+        assert!(help.contains(crate::editor::EXTERNAL_EDITOR_KEYS));
+        assert!(help.contains("/open <path>"));
+        assert!(help.contains("/attach PATH"));
+
+        app.handle_key_single_canvas(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.notice.contains(crate::editor::OPEN_FILE_HINT));
+        app.handle_key_single_canvas(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+        assert!(app.take_external_editor_request().is_some());
+        app.handle_key_single_canvas(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(app.take_external_editor_request().is_some());
+    }
+
+    #[test]
+    fn slash_autocomplete_lists_attach_and_open() {
+        let values: Vec<String> = crate::tui::build_slash_candidates()
+            .into_iter()
+            .map(|item| item.value)
+            .collect();
+        assert!(values.contains(&"/attach".to_owned()));
+        assert!(values.contains(&"/open".to_owned()));
     }
 }

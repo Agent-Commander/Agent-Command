@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     env, fs, io,
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -23,6 +23,9 @@ pub const MIN_EDITOR_LINES: u16 = 1;
 pub const MAX_EDITOR_LINES: u16 = 6;
 pub const LARGE_PASTE_LINE_THRESHOLD: usize = 10;
 pub const LARGE_PASTE_BYTE_THRESHOLD: usize = 4096;
+pub const EXTERNAL_EDITOR_KEYS: &str = "Ctrl+G / Ctrl+X e";
+pub const EXTERNAL_EDITOR_HINT: &str = "Ctrl+G / Ctrl+X e: $EDITOR";
+pub const OPEN_FILE_HINT: &str = "/open <path>: file in $EDITOR";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrefixMode {
@@ -50,6 +53,7 @@ pub enum EditorAction {
     None,
     Changed,
     Submit { text: String, steer: bool },
+    CursorMoved,
     OpenExternalEditor,
     RecallQueued(String),
 }
@@ -169,6 +173,15 @@ fn byte_offset_for_display_col(slice: &str, target_col: usize) -> usize {
         used += gw;
     }
     slice.len()
+}
+
+fn markdown_fence_for(content: &str) -> String {
+    let longest_run = content
+        .lines()
+        .map(|line| line.trim_start().chars().take_while(|c| *c == '`').count())
+        .max()
+        .unwrap_or(0);
+    "`".repeat(longest_run.max(2) + 1)
 }
 
 fn normalize_newlines(input: &str) -> String {
@@ -519,6 +532,44 @@ impl Composer {
         } else {
             self.insert_str(&normalized);
         }
+    }
+
+    pub fn attach_text_file(&mut self, label: &str, content: &str) -> PastedChunk {
+        let id = self.next_paste_id;
+        self.next_paste_id += 1;
+        let normalized = normalize_newlines(content);
+        let line_count = normalized.lines().count().max(1);
+        let clean_label = truncate_to_width(label.trim(), 40);
+        let placeholder = format!("[File #{id} · {clean_label} ({line_count} lines)]");
+        let fence = markdown_fence_for(&normalized);
+        let body = format!(
+            "Attached file `{clean_label}`:\n{fence}\n{}\n{fence}",
+            normalized.trim_end_matches('\n')
+        );
+        let chunk = PastedChunk {
+            id,
+            placeholder: placeholder.clone(),
+            content: body,
+            line_count,
+        };
+        self.pasted_chunks.push(chunk.clone());
+        let needs_leading_space = self.cursor > 0
+            && !self.text[..self.cursor]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        if needs_leading_space {
+            self.insert_char(' ');
+        }
+        self.insert_str(&placeholder);
+        self.insert_char(' ');
+        chunk
+    }
+
+    pub fn file_attachments(&self) -> impl Iterator<Item = &PastedChunk> {
+        self.pasted_chunks
+            .iter()
+            .filter(|chunk| chunk.placeholder.starts_with("[File #"))
     }
 
     pub fn force_inline_paste(&mut self, pasted: &str) {
@@ -968,27 +1019,27 @@ impl Composer {
             }
             (KeyCode::Left, m) if m.contains(KeyModifiers::CONTROL) => {
                 self.move_word_left();
-                EditorAction::None
+                EditorAction::CursorMoved
             }
             (KeyCode::Right, m) if m.contains(KeyModifiers::CONTROL) => {
                 self.move_word_right();
-                EditorAction::None
+                EditorAction::CursorMoved
             }
             (KeyCode::Char('b'), m) if m.contains(KeyModifiers::ALT) => {
                 self.move_word_left();
-                EditorAction::None
+                EditorAction::CursorMoved
             }
             (KeyCode::Char('f'), m) if m.contains(KeyModifiers::ALT) => {
                 self.move_word_right();
-                EditorAction::None
+                EditorAction::CursorMoved
             }
             (KeyCode::Left, _) => {
                 self.move_left();
-                EditorAction::None
+                EditorAction::CursorMoved
             }
             (KeyCode::Right, _) => {
                 self.move_right();
-                EditorAction::None
+                EditorAction::CursorMoved
             }
             (KeyCode::Up, _) => {
                 if self.move_up_or_history() {
@@ -1006,11 +1057,11 @@ impl Composer {
             }
             (KeyCode::Home, _) | (KeyCode::Char('a'), KeyModifiers::CONTROL) => {
                 self.move_home();
-                EditorAction::None
+                EditorAction::CursorMoved
             }
             (KeyCode::End, _) | (KeyCode::Char('e'), KeyModifiers::CONTROL) => {
                 self.move_end();
-                EditorAction::None
+                EditorAction::CursorMoved
             }
             (KeyCode::Backspace, m) if m.contains(KeyModifiers::ALT) => {
                 if self.delete_word_backward() {
@@ -1210,8 +1261,7 @@ impl Composer {
             let hint_area = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
             let hint_text = if self.running {
                 if self.queued_messages.is_empty() {
-                    "  Enter: Queue · Ctrl+Enter: Steer · Shift+Enter: newline · Ctrl+G: $EDITOR"
-                        .to_owned()
+                    format!("  Enter: Queue · Ctrl+Enter: Steer · Shift+Enter: newline · {EXTERNAL_EDITOR_HINT}")
                 } else {
                     format!(
                         "  [Queued: {}] Alt+↑ recall · Enter: Queue · Ctrl+Enter: Steer",
@@ -1219,8 +1269,7 @@ impl Composer {
                     )
                 }
             } else {
-                "  Shift+Enter: newline · / commands · @ files/models · ! shell · Ctrl+G: $EDITOR"
-                    .to_owned()
+                format!("  Shift+Enter: newline · / commands · @ files/models · ! shell · {EXTERNAL_EDITOR_HINT}")
             };
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
@@ -1306,6 +1355,49 @@ fn style_editor_row(
     spans
 }
 
+pub fn autocomplete_score(query: &str, candidate: &str) -> Option<i32> {
+    let query_lower = query.trim().to_lowercase();
+    if query_lower.is_empty() {
+        return Some(0);
+    }
+    let candidate_lower = candidate.to_lowercase();
+    let length_penalty = (candidate_lower.chars().count() as i32).min(80);
+    if candidate_lower == query_lower {
+        return Some(1000);
+    }
+    let file_name = candidate_lower
+        .rsplit('/')
+        .next()
+        .unwrap_or(&candidate_lower);
+    if file_name.starts_with(&query_lower) {
+        return Some(800 - length_penalty);
+    }
+    if candidate_lower.starts_with(&query_lower) {
+        return Some(700 - length_penalty);
+    }
+    if let Some(offset) = candidate_lower.find(&query_lower) {
+        return Some(500 - (offset as i32).min(100) - length_penalty);
+    }
+    if let Some(found) = fuzzy_match(&query_lower, candidate) {
+        return Some(200 + found.score.min(200) - length_penalty);
+    }
+    subsequence_gaps(&query_lower, &candidate_lower).map(|gaps| 100 - gaps.min(90) - length_penalty)
+}
+
+fn subsequence_gaps(query: &str, candidate: &str) -> Option<i32> {
+    let mut remaining = candidate.chars().enumerate();
+    let mut gaps = 0i32;
+    let mut last: Option<usize> = None;
+    for wanted in query.chars() {
+        let (idx, _) = remaining.find(|(_, c)| *c == wanted)?;
+        if let Some(prev) = last {
+            gaps += (idx - prev - 1) as i32;
+        }
+        last = Some(idx);
+    }
+    Some(gaps)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutocompleteItem {
     pub value: String,
@@ -1348,9 +1440,9 @@ impl AutocompletePopup {
                 if trimmed.is_empty() {
                     Some((0, item.clone()))
                 } else {
-                    let score = fuzzy_match(trimmed, &item.label)
-                        .map(|m| m.score + 40)
-                        .or_else(|| fuzzy_match(trimmed, &item.value).map(|m| m.score + 20))
+                    let score = autocomplete_score(trimmed, &item.value)
+                        .map(|score| score + 40)
+                        .or_else(|| autocomplete_score(trimmed, &item.label).map(|s| s + 20))
                         .or_else(|| fuzzy_match(trimmed, &item.detail).map(|m| m.score))?;
                     Some((score, item.clone()))
                 }
@@ -1391,6 +1483,23 @@ impl AutocompletePopup {
         self.selected = (self.selected + 1) % self.items.len();
     }
 
+    pub fn inserts_mention_on_enter(&self, composer: &Composer) -> bool {
+        let (Some(trigger), Some(item)) = (composer.active_trigger(), self.selected_item()) else {
+            return false;
+        };
+        if trigger.kind != TriggerKind::Mention {
+            return false;
+        }
+        let typed = &composer.text()[trigger.range];
+        let prefix = trigger_prefix(trigger.kind);
+        let wanted = if item.value.starts_with(prefix) {
+            item.value.clone()
+        } else {
+            format!("{prefix}{}", item.value)
+        };
+        typed != wanted
+    }
+
     pub fn apply_to(&mut self, composer: &mut Composer) -> bool {
         let Some(trigger) = composer.active_trigger() else {
             self.close();
@@ -1400,10 +1509,7 @@ impl AutocompletePopup {
             self.close();
             return false;
         };
-        let prefix = match trigger.kind {
-            TriggerKind::Command => "/",
-            TriggerKind::Mention => "@",
-        };
+        let prefix = trigger_prefix(trigger.kind);
         let inserted = if item.value.starts_with(prefix) {
             format!("{} ", item.value)
         } else {
@@ -1463,7 +1569,7 @@ impl AutocompletePopup {
 
         frame.render_widget(Clear, popup_rect);
         let block = Block::default()
-            .title(" Suggestions (Tab) ")
+            .title(" Suggestions · Tab/Enter insert · Esc ")
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .style(Style::default().bg(theme.surface_alt).fg(theme.fg))
@@ -1530,6 +1636,13 @@ impl AutocompletePopup {
     }
 }
 
+fn trigger_prefix(kind: TriggerKind) -> &'static str {
+    match kind {
+        TriggerKind::Command => "/",
+        TriggerKind::Mention => "@",
+    }
+}
+
 fn split_editor_command(raw: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut current = String::new();
@@ -1592,6 +1705,22 @@ pub fn edit_with_command(initial: &str, editor_cmd: &str) -> io::Result<Option<S
     Ok(Some(updated))
 }
 
+pub fn open_file_with_command(path: &Path, editor_cmd: &str) -> io::Result<bool> {
+    let parts = split_editor_command(editor_cmd);
+    let Some((program, args)) = parts.split_first() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "external editor command is empty",
+        ));
+    };
+    let status = Command::new(program).args(args).arg(path).status()?;
+    Ok(status.success())
+}
+
+pub fn open_file_in_external_editor(path: &Path) -> io::Result<bool> {
+    open_file_with_command(path, &resolve_editor_command())
+}
+
 pub fn edit_in_external_editor(initial: &str) -> io::Result<Option<String>> {
     let cmd = resolve_editor_command();
     edit_with_command(initial, &cmd)
@@ -1600,6 +1729,40 @@ pub fn edit_in_external_editor(initial: &str) -> io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autocomplete_score_matches_repeated_letters_and_prefers_file_name_prefix() {
+        assert!(autocomplete_score("app", "app.py").is_some());
+        assert!(autocomplete_score("app", "src/app.py").is_some());
+        assert!(autocomplete_score("apy", "app.py").is_some());
+        assert!(autocomplete_score("zzz", "app.py").is_none());
+        assert!(
+            autocomplete_score("app", "src/app.py").unwrap()
+                > autocomplete_score("app", "docs/mapping.md").unwrap()
+        );
+        assert!(autocomplete_score("app.py", "app.py") > autocomplete_score("app", "app.py"));
+    }
+
+    #[test]
+    fn text_file_attachment_chip_expands_to_fenced_content_on_submit() {
+        let mut composer = Composer::new();
+        composer.insert_str("review");
+        let chunk = composer.attach_text_file("logs/error.txt", "line one\n```\nline three\n");
+        assert_eq!(chunk.line_count, 3);
+        assert!(composer
+            .text()
+            .contains("review [File #1 · logs/error.txt (3 lines)] "));
+        assert_eq!(composer.file_attachments().count(), 1);
+        let text = composer.take_submission().unwrap();
+        assert!(text.starts_with("review Attached file `logs/error.txt`:\n````\nline one"));
+        assert!(text.ends_with("line three\n````"));
+    }
+
+    #[test]
+    fn open_file_with_empty_editor_command_is_rejected() {
+        let error = open_file_with_command(Path::new("app.py"), "  ").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
     use ratatui::{backend::TestBackend, Terminal};
 
     fn press(composer: &mut Composer, code: KeyCode, mods: KeyModifiers) -> EditorAction {
