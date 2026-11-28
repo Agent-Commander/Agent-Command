@@ -92,9 +92,10 @@ fn model_pins_round_trip_through_versioned_state_and_refuse_aliases() {
         stdout(&pinned),
         "Pinned claude/work · claude-opus-5-5 high\n"
     );
-    assert_eq!(
-        stdout(&model(&["show"])),
-        "claude/work · claude-opus-5-5 high\n"
+    let shown = stdout(&model(&["show"]));
+    assert!(
+        shown.ends_with("Saved pins         1\n  claude/work · claude-opus-5-5 high\n"),
+        "{shown}"
     );
     let state = root.join("agent-command-routing-v1/native-pins-v1.json");
     assert!(std::fs::read_to_string(&state)
@@ -116,7 +117,9 @@ fn model_pins_round_trip_through_versioned_state_and_refuse_aliases() {
         stdout(&model(&["unpin", "claude", "work"])),
         "Unpinned claude/work\n"
     );
-    assert_eq!(stdout(&model(&["show"])), "");
+    let cleared = stdout(&model(&["show"]));
+    assert!(cleared.contains("Saved pins         none"), "{cleared}");
+    assert!(!cleared.contains("claude/work"), "{cleared}");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -407,4 +410,48 @@ fn vault_subcommand_is_documented_and_round_trips_in_isolated_root() {
     let after_delete = run(&["list"]);
     assert!(String::from_utf8_lossy(&after_delete.stdout).contains("No secrets stored."));
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn model_show_prints_active_defaults_without_any_saved_state() {
+    let root = std::env::temp_dir().join(format!("agent-cli-model-show-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let output = Command::new(env!("CARGO_BIN_EXE_agent-command"))
+        .args(["model", "show"])
+        .env("SUB_AUTH_DIR", &root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("Commander routing  Auto (task difficulty and usage headroom)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Default model      provider default"),
+        "{text}"
+    );
+    assert!(text.contains("Saved pins         none"), "{text}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn triage_help_flags_print_usage_and_succeed() {
+    for flag in ["--help", "-h"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_agent-command"))
+            .args(["triage", flag])
+            .env(
+                "SUB_AUTH_DIR",
+                std::env::temp_dir().join("agent-cli-triage-help"),
+            )
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{flag}: {output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.starts_with("agent-command triage [--json] [--pipe claude|codex|gemini]"),
+            "{flag}: {text}"
+        );
+        assert!(text.contains("-h, --help"), "{flag}: {text}");
+    }
 }

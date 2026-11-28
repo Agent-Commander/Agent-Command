@@ -56,15 +56,10 @@ fn is_word_boundary(prev: Option<char>, current: char) -> bool {
     }
 }
 
+const MAX_IN_WORD_GAP: usize = 2;
+
 pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Some(FuzzyMatch {
-            score: 0,
-            positions: Vec::new(),
-        });
-    }
-    let query_chars: Vec<char> = trimmed.chars().flat_map(char::to_lowercase).collect();
+    let query_chars: Vec<char> = query.trim().chars().flat_map(char::to_lowercase).collect();
     if query_chars.is_empty() {
         return Some(FuzzyMatch {
             score: 0,
@@ -77,27 +72,73 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
         .map(|c| c.to_lowercase().next().unwrap_or(*c))
         .collect();
 
-    let mut positions = Vec::with_capacity(query_chars.len());
-    let mut search_from = 0usize;
-    for &qc in &query_chars {
-        let mut found = None;
-        for (idx, &cc) in cand_lower.iter().enumerate().skip(search_from) {
-            if cc == qc {
-                let prev = idx.checked_sub(1).and_then(|i| cand_chars.get(i).copied());
-                let boundary = is_word_boundary(prev, cand_chars[idx]);
-                if found.is_none() || boundary {
-                    found = Some(idx);
-                    if boundary {
-                        break;
-                    }
-                }
-            }
-        }
-        let pos = found?;
-        positions.push(pos);
-        search_from = pos + 1;
-    }
+    (0..cand_chars.len())
+        .filter(|&start| cand_lower[start] == query_chars[0] && boundary_at(&cand_chars, start))
+        .filter_map(|start| align_from(&query_chars, &cand_chars, &cand_lower, start))
+        .filter(|positions| is_coherent(&cand_chars, positions))
+        .map(|positions| FuzzyMatch {
+            score: alignment_score(&query_chars, &cand_chars, &cand_lower, &positions),
+            positions,
+        })
+        .max_by_key(|found| found.score)
+}
 
+fn boundary_at(cand_chars: &[char], index: usize) -> bool {
+    let prev = index.checked_sub(1).map(|i| cand_chars[i]);
+    is_word_boundary(prev, cand_chars[index])
+}
+
+fn align_from(
+    query_chars: &[char],
+    cand_chars: &[char],
+    cand_lower: &[char],
+    start: usize,
+) -> Option<Vec<usize>> {
+    let mut positions = Vec::with_capacity(query_chars.len());
+    positions.push(start);
+    for &qc in &query_chars[1..] {
+        let after = positions.last().copied().unwrap_or(start) + 1;
+        let next = if cand_lower.get(after) == Some(&qc) {
+            after
+        } else {
+            let mut matching = (after..cand_lower.len()).filter(|&idx| cand_lower[idx] == qc);
+            let first = matching.next()?;
+            if boundary_at(cand_chars, first) {
+                first
+            } else {
+                matching
+                    .find(|&idx| boundary_at(cand_chars, idx))
+                    .filter(|_| first - after > MAX_IN_WORD_GAP)
+                    .unwrap_or(first)
+            }
+        };
+        positions.push(next);
+    }
+    Some(positions)
+}
+
+fn is_coherent(cand_chars: &[char], positions: &[usize]) -> bool {
+    positions.windows(2).all(|pair| {
+        let (prev, pos) = (pair[0], pair[1]);
+        pos == prev + 1
+            || boundary_at(cand_chars, pos)
+            || is_small_in_word_gap(cand_chars, prev, pos)
+    })
+}
+
+fn is_small_in_word_gap(cand_chars: &[char], prev: usize, pos: usize) -> bool {
+    pos - prev - 1 <= MAX_IN_WORD_GAP
+        && cand_chars[prev + 1..pos]
+            .iter()
+            .all(|c| c.is_alphanumeric())
+}
+
+fn alignment_score(
+    query_chars: &[char],
+    cand_chars: &[char],
+    cand_lower: &[char],
+    positions: &[usize],
+) -> i32 {
     let mut score = 100i32;
     let cand_lower_str: String = cand_lower.iter().collect();
     let query_lower_str: String = query_chars.iter().collect();
@@ -109,11 +150,10 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
 
     let mut prev_pos: Option<usize> = None;
     let mut consecutive = 0i32;
-    for &pos in &positions {
-        let prev_char = pos.checked_sub(1).and_then(|i| cand_chars.get(i).copied());
+    for &pos in positions {
         if pos == 0 {
             score += 30;
-        } else if is_word_boundary(prev_char, cand_chars[pos]) {
+        } else if boundary_at(cand_chars, pos) {
             score += 22;
         }
         if let Some(p) = prev_pos {
@@ -130,13 +170,36 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     }
 
     score -= (cand_chars.len().saturating_sub(query_chars.len()) as i32).min(40);
-    Some(FuzzyMatch { score, positions })
+    score
+}
+
+fn word_prefix_match(query: &str, text: &str) -> Option<FuzzyMatch> {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let every_token_starts_a_word = tokens
+        .iter()
+        .all(|token| words.iter().any(|word| word.starts_with(token.as_str())));
+    every_token_starts_a_word.then(|| FuzzyMatch {
+        score: 60
+            + tokens
+                .iter()
+                .map(|token| token.len() as i32 * 4)
+                .sum::<i32>(),
+        positions: Vec::new(),
+    })
 }
 
 fn score_palette_item(query: &str, item: &PaletteItem) -> Option<(i32, Vec<usize>)> {
     let label_match = fuzzy_match(query, &item.label);
     let combined = format!("{} {} {}", item.category, item.label, item.detail);
-    let combined_match = fuzzy_match(query, &combined);
+    let combined_match = word_prefix_match(query, &combined);
     let shortcut_match = if item.shortcut.is_empty() {
         None
     } else {
@@ -916,5 +979,77 @@ mod tests {
             .unwrap();
         assert_eq!(palette.handle_click(0, 0), PaletteAction::Closed);
         assert!(!palette.is_open());
+    }
+
+    fn app_palette() -> CommandPalette {
+        let items = crate::tui::build_palette_items(&[], &[], crate::tui::PaletteState::default());
+        let mut palette = CommandPalette::new(items);
+        palette.open();
+        palette
+    }
+
+    fn rendered_text(palette: &mut CommandPalette, width: u16, height: u16) -> String {
+        let theme = UiPalette::dark_deck();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| palette.render(frame, frame.area(), &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn unrelated_queries_match_nothing_and_render_no_matching_commands() {
+        assert!(fuzzy_match("email", "Cycle Commander Profile").is_none());
+        assert!(fuzzy_match("mcp", "Cycle Commander Permission Mode").is_none());
+        let mut palette = app_palette();
+        for query in ["email", "mcp"] {
+            palette.set_query(query);
+            assert!(
+                palette.filtered().is_empty(),
+                "{query} matched {:?}",
+                palette
+                    .filtered()
+                    .iter()
+                    .map(|entry| palette.items[entry.item_index].label.clone())
+                    .collect::<Vec<_>>()
+            );
+            for (width, height) in [(80, 24), (120, 40)] {
+                let screen = rendered_text(&mut palette, width, height);
+                assert!(screen.contains("No matching commands"), "{screen}");
+                assert!(!screen.contains("Cycle Commander Profile"), "{screen}");
+            }
+            assert!(palette.row_hit_rects().is_empty());
+        }
+    }
+
+    #[test]
+    fn real_queries_still_match_their_commands() {
+        let mut palette = app_palette();
+        for (query, id) in [
+            ("settings", "settings.open"),
+            ("diff", "view.diff"),
+            ("rail", "view.rail"),
+            ("prodgate", "prodgate.toggle"),
+            ("chk upd", "update.trigger"),
+        ] {
+            palette.set_query(query);
+            assert_eq!(
+                palette.selected_item().map(|item| item.id.as_str()),
+                Some(id),
+                "{query}"
+            );
+        }
+        palette.set_query("settings");
+        let screen = rendered_text(&mut palette, 120, 40);
+        assert!(screen.contains("Open Settings & Accounts"), "{screen}");
+        assert!(!screen.contains("No matching commands"), "{screen}");
     }
 }
